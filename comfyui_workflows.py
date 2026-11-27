@@ -1,9 +1,9 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.16.2
+version: 0.17.0
 license: MIT
-description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
+description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
 
 Written with AI assistance (Claude by Anthropic); reviewed and maintained
@@ -497,6 +497,79 @@ v0.16.2
 - The attached images are read once per request (images_attached)
   instead of up to three times; each call decoded them again and minted
   new unique file names.
+
+v0.17.0 (part 1: free audio mode)
+- Audio workflows (ACE-Step 1.5 in ComfyUI). A workflow with an audio
+  output (SaveAudio, SaveAudioMP3, SaveAudioOpus, SaveAudioAdvanced,
+  PreviewAudio) and no image output takes its own path (_audio_run);
+  before, the pipe refused it for lacking an image output.
+- Message: tags as plain text, lyrics from the first line that starts
+  with "[" up to the next flag (_split_lyrics). "--" and the em dash
+  start a flag everywhere, inside the lyrics too. Placeholders like
+  "(Text)" from a style template stop the job with a hint. No
+  translation. The model's system prompt goes in front of the tags.
+- New flags (field of TextEncodeAceStepAudio1.5): --bpm, --tonart
+  (keyscale), --takt (timesignature), --sprache (language), --dauer
+  (duration AND seconds of EmptyAceStep1.5LatentAudio), --temp
+  (temperature), --lm-cfg (cfg_scale), --top-p (top_p). Choice fields
+  are matched against ComfyUI's lists (/object_info), numbers against
+  the node limits - when used and when saving defaults.
+- --format flac|mp3|opus and --qualität for SaveAudioAdvanced; the
+  quality lives in the input "format.quality" (checked against a mp3
+  API export 2026-11-27) and is dropped for flac. --batch sets
+  batch_size of the audio latent, capped by the new admin valve
+  max_batch_audio (default 4). User valves for images (steps, batch)
+  do not apply to audio workflows; --steps/--cfg still work.
+- --start runs with the workflow's values when neither tags nor lyrics
+  are typed (a message of flags only saves defaults, as for images).
+- Seed: a seed field fed by another node (e.g. "Int (Seed)" that drives
+  KSampler AND the ACE encoder) is now set at its source node. Before,
+  the pipe wrote a number into the KSampler, cut the link and left the
+  encoder on the old seed. Applies to image workflows too. A literal
+  seed on the ACE encoder varies together with the sampler.
+- Result: ComfyUI reports audio files under "audio" in the history.
+  They always go to Open WebUI's file storage and show as a player plus
+  download link: an audio tag inside a div, the address as text between
+  the tags (Open WebUI's HTMLToken.svelte; src is not read, and without
+  the div the tags show as text). A ComfyUI address would be refused
+  with 403 (cross-site) when Open WebUI runs behind a proxy. MIME types
+  for .flac/.mp3/.opus/.ogg/.wav/.m4a added (a FLAC was stored as
+  image/png before).
+- Info line: tags, number of lyric lines, BPM, key, time signature,
+  language, duration, temperature, LM-cfg, format, seed.
+- --help shows the audio levers and flags (_describe_audio).
+- Flag names may contain umlauts (FLAG_RE), for --qualität.
+- Refactoring: saving defaults (_defaults_reply), merging defaults
+  (_merge_defaults) and the chat title (_auto_title) moved out of _run,
+  unchanged, shared by both paths.
+
+v0.17.0 (part 2: style templates)
+- Style templates for audio workflows in STYLES_FILE
+  (/app/backend/data/comfy_audio_styles.json), one file for all users
+  and all audio workflows; first filling with the eleven templates of
+  "ACE-Step Stilvorlagen v2" ships as a separate JSON file.
+- --stil name: a unique start of the name is enough (also a part of the
+  key or title). Layers, the last wins: workflow < saved defaults <
+  style < message; a bare flag still means "workflow value". Without
+  typed tags the template's tags apply. Without lyrics (and without
+  --start) the template is shown instead of a run.
+- --stile lists all templates, --stil-zeigen shows one: values and tags
+  as click-to-copy strings (inline code), lyrics skeleton plus
+  --stil name in one code block (inline code cannot hold line breaks).
+  --stil-speichern name takes
+  tags, lyrics and music flags of the message (with --stil other: a
+  changed copy; --titel, --beschreibung); an existing name needs
+  --überschreiben and the admin role. --stil-löschen name asks first
+  and deletes with --ja, admins only. Values are validated as for
+  defaults.
+- Safe JSON writing (review point 6): defaults and style file are
+  written into a temp file and swapped in with os.replace, under a
+  thread lock plus an flock on "<file>.lock". Saving defaults only
+  changes this user's entry inside the lock, so parallel saves are no
+  longer lost. A broken defaults file is kept as ".defekt-<time>"
+  instead of being overwritten; a broken style file is never written.
+- Info line: "Stil: name (title)"; defaults replaced by the style are
+  marked as overridden.
 """
 
 import asyncio
@@ -505,17 +578,28 @@ import copy
 import inspect
 import json
 import math
+import os
 import random
 import re
+import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import aiohttp
 from pydantic import BaseModel, Field
 
+try:  # file lock across worker processes (Linux container)
+    import fcntl
+except ImportError:  # pragma: no cover - Windows test runs
+    fcntl = None
+
 WORKFLOW_DIR = Path("/app/backend/data/comfy_workflows")
 DEFAULTS_FILE = Path("/app/backend/data/comfy_pipe_defaults.json")
+# v0.17.0: style templates for audio workflows, shared by all users
+STYLES_FILE = Path("/app/backend/data/comfy_audio_styles.json")
 
 # Node titles you assign in ComfyUI
 TITLE_PROMPT = "PIPE_PROMPT"
@@ -673,6 +757,66 @@ IMAGE_OUTPUT_TYPES = {
 }
 CFG_FIELDS = {"CFGGuider": "cfg", "KSampler": "cfg", "KSamplerAdvanced": "cfg"}
 
+# --- Audio workflows (v0.17.0) ---
+AUDIO_OUTPUT_TYPES = {
+    "SaveAudio",
+    "SaveAudioMP3",
+    "SaveAudioOpus",
+    "SaveAudioAdvanced",
+    "PreviewAudio",
+}
+# Text encoders of ACE-Step; the pipe finds tags/lyrics and the music
+# parameters by field name, so the 1.0 encoder works for what it has.
+AUDIO_ENCODER_PREFIX = "TextEncodeAceStepAudio"
+AUDIO_LATENT_TYPES = {"EmptyAceStep1.5LatentAudio", "EmptyAceStepLatentAudio"}
+# flag -> field of the encoder
+AUDIO_ENCODER_FIELDS = {
+    "bpm": "bpm",
+    "tonart": "keyscale",
+    "takt": "timesignature",
+    "sprache": "language",
+    "dauer": "duration",
+    "temp": "temperature",
+    "lm-cfg": "cfg_scale",
+    "top-p": "top_p",
+}
+AUDIO_COMBO_FLAGS = ("takt", "sprache", "tonart")  # checked against ComfyUI's list
+# flag -> (type, lowest, highest); bounds as in ComfyUI's node definitions
+# (top-p narrowed to the meaningful 0..1)
+AUDIO_NUMERIC_FLAGS = {
+    "bpm": (int, 10, 300),
+    "dauer": (float, 1, 1000),
+    "temp": (float, 0, 2),
+    "lm-cfg": (float, 0, 100),
+    "top-p": (float, 0, 1),
+    "batch": (int, 1, 1000),
+}
+AUDIO_FORMATS = ("flac", "mp3", "opus")
+AUDIO_QUALITY = {  # options of SaveAudioAdvanced, first = default
+    "mp3": ["V0", "128k", "320k"],
+    "opus": ["128k", "64k", "96k", "192k", "320k"],
+}
+AUDIO_QUALITY_NODES = {"SaveAudioMP3": "mp3", "SaveAudioOpus": "opus"}
+AUDIO_EXTS = (".flac", ".mp3", ".opus", ".ogg", ".wav", ".m4a")
+AUDIO_INLINE_MAX = 20 * 1024 * 1024  # base64 fallback only below this size
+# Style templates (v0.17.0 part 2). Flags a template may carry:
+STYLE_VALUE_FLAGS = tuple(AUDIO_ENCODER_FIELDS) + ("format", "qualität")
+# Commands around templates - never stored as defaults or in a template
+STYLE_COMMAND_FLAGS = {
+    "stil",
+    "stile",
+    "stil-zeigen",
+    "stil-speichern",
+    "stil-löschen",
+    "überschreiben",
+    "titel",
+    "beschreibung",
+    "ja",
+}
+STYLE_NAME_MAX = 40
+# Nodes whose value can stand in for a linked seed field (v0.17.0)
+SEED_SOURCE_FIELDS = ("value", "seed", "noise_seed", "int")
+
 # Blocks that Open WebUI itself writes into the message text (for example
 # the description of attached files). They do not belong in the prompt.
 WRAPPER_TAGS = (
@@ -697,6 +841,113 @@ WRAPPER_RE = re.compile(
 # Open WebUI's Context Compaction puts the chat summary into the system
 # message with this prefix. Not an XML block, so handled separately.
 COMPACTION_MARKER = "[CONVERSATION SUMMARY]"
+
+
+_JSON_LOCKS: dict = {}
+_JSON_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _json_lock(path: Path):
+    """Serialise read-modify-write of a JSON file (v0.17.0, review point 6):
+    a thread lock inside this process plus an flock on "<file>.lock" for
+    several worker processes. Held only for the short synchronous update."""
+    with _JSON_LOCKS_GUARD:
+        lock = _JSON_LOCKS.setdefault(str(path), threading.Lock())
+    with lock:
+        handle = None
+        if fcntl is not None:
+            try:
+                handle = open(f"{path}.lock", "a")
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except OSError:
+                handle = None  # read-only folder etc.: thread lock only
+        try:
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                finally:
+                    handle.close()
+
+
+def _read_json(path: Path) -> tuple[dict, Optional[str]]:
+    """(content, error). A missing file is an empty dict without error; a
+    broken one returns ({}, reason) and stays untouched."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, None
+    except OSError as e:
+        return {}, f"nicht lesbar ({e})"
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError as e:
+        return {}, f"kein gültiges JSON ({e})"
+    if not isinstance(data, dict):
+        return {}, "kein JSON-Objekt"
+    return data, None
+
+
+def _write_json_atomic(path: Path, data: dict):
+    """Write into a temp file next to the target, then os.replace: readers
+    see the old or the new file, never half of it."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _update_json(path: Path, change: Callable[[dict], Any], keep_broken: bool):
+    """Locked read-modify-write. change(data) edits data in place and
+    returns a result; returning None (or raising) writes nothing.
+    A broken file: keep_broken=True refuses (ValueError), otherwise it is
+    renamed to "<file>.defekt-<time>" and the update starts empty."""
+    with _json_lock(path):
+        data, err = _read_json(path)
+        if err:
+            if keep_broken:
+                raise ValueError(f"{path.name}: {err}")
+            try:
+                os.replace(path, path.with_name(f"{path.name}.defekt-{time.strftime('%Y%m%d-%H%M%S')}"))
+            except OSError:
+                pass
+        result = change(data)
+        if result is not None:
+            _write_json_atomic(path, data)
+        return result
+
+
+def _style_key(text: str) -> str:
+    """Style name as stored: lower case, umlauts spelled out, a-z0-9 and -."""
+    text = str(text).strip().lower()
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        text = text.replace(a, b)
+    return _slug(text)
+
+
+def _split_lyrics(text: str) -> tuple[str, str]:
+    """Audio messages (v0.17.0): the lyrics run from the first line that
+    starts with "[" (e.g. "[Verse 1 - Lead Vocal]") up to the next flag or
+    the end. Returns (everything else, lyrics). "--" and the em dash start
+    a flag everywhere, inside the lyrics too (decision 2026-11-27)."""
+    m = re.search(r"(?m)^[ \t]*\[", text)
+    if not m:
+        return text, ""
+    start = m.start()
+    flag = FLAG_RE.search(text, m.end())
+    end = flag.start() if flag else len(text)
+    return text[:start] + "\n" + text[end:], text[start:end].strip()
 
 
 def _strip_wrappers(text: str) -> str:
@@ -879,7 +1130,8 @@ def _voice_parse(text: str) -> Optional[dict]:
 
 # v0.15.0: "--" or the em dash Open WebUI makes of it; the en dash no
 # longer starts a flag
-FLAG_RE = re.compile(r"(?:--|\u2014)\s*([a-zA-Z][a-zA-Z0-9_-]*)")
+# v0.17.0: umlauts allowed in flag names (--qualität)
+FLAG_RE = re.compile(r"(?:--|\u2014)\s*([a-zA-ZäöüÄÖÜß][a-zA-Z0-9äöüÄÖÜß_-]*)")
 
 # Flags that print something instead of rendering - they need no prompt
 COMMAND_FLAGS = {
@@ -928,6 +1180,12 @@ _MIME_BY_SUFFIX = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".gif": "image/gif",
+    ".flac": "audio/flac",  # v0.17.0: audio results
+    ".mp3": "audio/mpeg",
+    ".opus": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
 }
 
 
@@ -1011,6 +1269,10 @@ class Pipe:
         )
         max_batch: int = Field(
             default=8, description="Obergrenze für --batch, schützt vor VRAM-Unfällen."
+        )
+        max_batch_audio: int = Field(
+            default=4,
+            description="Obergrenze für --batch bei Audio-Workflows (Songs pro Auftrag).",
         )
         max_images: int = Field(
             default=8,
@@ -1361,6 +1623,45 @@ class Pipe:
                 h["image"] = (node_id, "image")
             if ctype in IMAGE_OUTPUT_TYPES:
                 h.setdefault("outputs", []).append(node_id)
+            # v0.17.0: audio workflows
+            if ctype in AUDIO_OUTPUT_TYPES:
+                h.setdefault("audio_outputs", []).append(node_id)
+            if ctype.startswith(AUDIO_ENCODER_PREFIX) and "audio_encoder" not in h:
+                h["audio_encoder"] = node_id
+            if ctype in AUDIO_LATENT_TYPES and "audio_latent" not in h:
+                h["audio_latent"] = node_id
+
+        # v0.17.0: a workflow with an audio output and no image output
+        # takes the audio path; the encoder's tags field is the prompt
+        h["audio"] = bool(h.get("audio_outputs")) and not h.get("outputs")
+        enc = h.get("audio_encoder")
+        if enc:
+            enc_inputs = wf[enc].get("inputs", {})
+            if "prompt" not in h and isinstance(enc_inputs.get("tags"), str):
+                h["prompt"] = (enc, "tags")
+            if isinstance(enc_inputs.get("lyrics"), str):
+                h["lyrics"] = (enc, "lyrics")
+
+        # v0.17.0: a seed field fed by another node (e.g. "Int (Seed)" that
+        # drives the sampler AND the ACE encoder) is set at its source.
+        # Writing a number into the sampler would cut the link and leave
+        # the other consumers on the old value.
+        if h.get("seed"):
+            sid, sfield = h["seed"]
+            link = wf[sid].get("inputs", {}).get(sfield)
+            if isinstance(link, list) and link:
+                src = str(link[0])
+                src_inputs = wf.get(src, {}).get("inputs", {})
+                for cand in SEED_SOURCE_FIELDS:
+                    val = src_inputs.get(cand)
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        h["seed"] = (src, cand)
+                        break
+        # A literal seed on the ACE encoder varies together with the sampler
+        if enc:
+            enc_seed = wf[enc].get("inputs", {}).get("seed")
+            if isinstance(enc_seed, int) and not isinstance(enc_seed, bool):
+                h["seed_extra"] = [(enc, "seed")]
 
         # Fallback: locate the positive prompt via the guider/sampler
         if "prompt" not in h:
@@ -1857,10 +2158,72 @@ class Pipe:
                     )
                     out.pop("ar")
 
+        # --- Audio values (v0.17.0): same check when saving and using ---
+        if h.get("audio"):
+            more = await self._normalize_audio(session, base, wf, h, out)
+            notes += more
+
         # --- Series values (v0.14.1): same check when saving and using ---
         out, more = self._check_series_values(out)
         notes += more
         return out, notes
+
+    async def _normalize_audio(self, session, base: str, wf: dict, h: dict, out: dict):
+        """Check the audio flags in place (v0.17.0): choice fields against
+        ComfyUI's lists, numbers against the node limits, --format against
+        flac/mp3/opus. Invalid values are dropped with a note."""
+        notes: list[str] = []
+        enc = h.get("audio_encoder")
+        ctype = wf[enc].get("class_type", "") if enc else ""
+        for flag in AUDIO_COMBO_FLAGS:
+            text = str(out.get(flag, "")).strip()
+            if not text or not enc:
+                continue
+            options = (
+                await self._field_options(
+                    session, base, ctype, AUDIO_ENCODER_FIELDS[flag]
+                )
+                if session is not None
+                else []
+            )
+            if not options:
+                continue  # no list from ComfyUI: ComfyUI itself will check
+            match, err = self._match_option(text, options, "Option")
+            if err:
+                notes.append(f"--{flag}: {err} — nicht übernommen")
+                out.pop(flag)
+            else:
+                out[flag] = match
+        for flag, (kind, low, high) in AUDIO_NUMERIC_FLAGS.items():
+            text = str(out.get(flag, "")).strip()
+            if not text:
+                continue
+            try:
+                value = float(text.replace(",", "."))
+                if kind is int:
+                    value = int(round(value))
+            except ValueError:
+                value = None
+            if value is None or not (low <= value <= high):
+                notes.append(
+                    f"--{flag} {text}: erlaubt sind Zahlen von {low} bis {high} "
+                    "— nicht übernommen"
+                )
+                out.pop(flag)
+            else:
+                out[flag] = f"{value:g}" if isinstance(value, float) else str(value)
+        text = str(out.get("format", "")).strip().lower()
+        if text:
+            if text in AUDIO_FORMATS:
+                out["format"] = text
+            else:
+                notes.append(
+                    f"--format {out['format']}: erlaubt sind "
+                    + ", ".join(AUDIO_FORMATS)
+                    + " — nicht übernommen"
+                )
+                out.pop("format")
+        return notes
 
     @staticmethod
     def _check_series_values(values: dict):
@@ -2055,25 +2418,24 @@ class Pipe:
         return f"{user_id or 'anon'}::{pipe_id}"
 
     def _load_defaults(self, user_id, pipe_id: str) -> dict:
-        try:
-            data = json.loads(DEFAULTS_FILE.read_text(encoding="utf-8"))
-            return dict(data.get(self._defaults_key(user_id, pipe_id), {}))
-        except Exception:
-            return {}
+        data, _err = _read_json(DEFAULTS_FILE)
+        entry = data.get(self._defaults_key(user_id, pipe_id), {})
+        return dict(entry) if isinstance(entry, dict) else {}
 
     def _save_defaults(self, user_id, pipe_id: str, values: dict):
-        try:
-            data = json.loads(DEFAULTS_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+        """v0.17.0: locked and atomic (review point 6). Only this user's
+        entry changes; parallel saves of other users are no longer lost.
+        A broken file is kept as .defekt-<time> instead of being overwritten."""
         key = self._defaults_key(user_id, pipe_id)
-        if values:
-            data[key] = values
-        else:
-            data.pop(key, None)
-        DEFAULTS_FILE.write_text(
-            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
-        )
+
+        def change(data: dict):
+            if values:
+                data[key] = values
+            else:
+                data.pop(key, None)
+            return True
+
+        _update_json(DEFAULTS_FILE, change, keep_broken=False)
 
     def _listers(self, h: dict, wf: dict) -> dict:
         """Build a listing flag for every flag that has an option list:
@@ -2120,6 +2482,31 @@ class Pipe:
         return out
 
     def _known_flags(self, h: dict) -> set:
+        if h.get("audio"):
+            # v0.17.0: audio workflows have their own set; image flags such
+            # as --ar or --no are reported as unknown there
+            known = {
+                "help",
+                "seed",
+                "steps",
+                "cfg",
+                "batch",
+                "reset",
+                "start",
+                "format",
+                "qualität",
+                "kill-ollama-tasks",
+                "unload-ollama",
+                "unload-comfy",
+                "handover",
+                "handover-comfy",
+                "handover-ollama",
+            }
+            known |= set(AUDIO_ENCODER_FIELDS)
+            known |= STYLE_COMMAND_FLAGS
+            known |= set(h["markers"])
+            known |= {m + "s" for m in h["markers"]}
+            return known
         known = {
             "help",
             "no",
@@ -3087,6 +3474,22 @@ in der Info-Zeile vermerkt.
                         out.append(txt)
             return "\n\n".join(out)
 
+        # --- Audio workflows (v0.17.0): own path ---
+        if h.get("audio"):
+            return await self._audio_run(
+                body,
+                raw,
+                __user__,
+                __event_emitter__,
+                __metadata__,
+                pipe_id,
+                wf,
+                name,
+                h,
+                user_valves,
+                _slot_ctx,
+            )
+
         # --- Image series (v0.14.0) ---
         # Before help, saved defaults and the empty-prompt check: a bare
         # "--los" would otherwise be treated as a defaults message.
@@ -3142,54 +3545,9 @@ in der Info-Zeile vermerkt.
         command_flags = COMMAND_FLAGS | set(listers)
 
         if not prompt and flags and not (set(flags) & command_flags):
-            known = self._known_flags(h)
-            unknown = [k for k in flags if k not in known]
-            accepted = {k: v for k, v in flags.items() if k in known}
-
-            # A flag without a value resets exactly that entry
-            resets = [k for k, v in accepted.items() if not str(v).strip()]
-            notes: list[str] = []
-            for k in resets:
-                accepted.pop(k)
-                if defaults.pop(k, None) is not None:
-                    notes.append(
-                        f"`--{k}` zurückgesetzt — es gilt wieder der Wert aus dem Workflow."
-                    )
-                else:
-                    notes.append(f"`--{k}` war nicht gesetzt — nichts zu ändern.")
-
-            # Validate the values so that errors show up when saving
-            # and not only at the next image
-            accepted, more = await self._normalize_standalone(wf, h, accepted)
-            notes += more
-            for k in list(accepted):
-                if re.fullmatch(r"lora\d+", k):
-                    merged = self._merge_lora_value(defaults.get(k, ""), accepted[k])
-                    if merged:
-                        accepted[k] = merged
-                    else:
-                        accepted.pop(k)
-            defaults.update(accepted)
-            self._save_defaults(user_id, pipe_id, defaults)
-
-            if defaults:
-                lines = [
-                    f"Vorgaben für **{name}** (gelten in allen Chats, "
-                    "`--reset` löscht alle):",
-                    "",
-                ]
-                lines += [f"- `--{k} {v}`".rstrip() for k, v in defaults.items()]
-            else:
-                lines = [f"Für **{name}** sind keine Vorgaben gespeichert."]
-            if notes:
-                lines += [""] + notes
-            if unknown:
-                lines += [
-                    "",
-                    "Unbekannt und nicht gespeichert: "
-                    + ", ".join("--" + u for u in unknown),
-                ]
-            return "\n".join(lines)
+            return await self._defaults_reply(
+                user_id, pipe_id, name, wf, h, flags, defaults
+            )
 
         if not prompt and not has_image_input and not (set(flags) & command_flags):
             return (
@@ -3198,22 +3556,7 @@ in der Info-Zeile vermerkt.
             )
 
         msg_flags = dict(flags)
-        bare = {
-            k
-            for k, v in msg_flags.items()
-            if not str(v).strip() and k not in command_flags
-        }
-        if defaults:
-            merged = {**defaults, **flags}
-            for k in flags:
-                if k in bare:
-                    continue
-                if re.fullmatch(r"lora\d+", k) and k in defaults:
-                    merged[k] = self._merge_lora_value(defaults[k], flags[k])
-            flags = merged
-        for k in bare:
-            # For this one image the value from the workflow file applies
-            flags.pop(k, None)
+        flags = self._merge_defaults(flags, defaults, command_flags)
 
         base = self.valves.comfy_url.rstrip("/")
         used: list[str] = []
@@ -3225,23 +3568,7 @@ in der Info-Zeile vermerkt.
         # block so that "empty" refers to the typed text only - chats with
         # their own prompt keep their usual title.
         if not prompt:
-            meta = __metadata__ or {}
-            # v0.16.2: OWUI passes the model entry as a dict today; tolerate
-            # a plain model id (string) as well instead of failing the job.
-            model_meta = meta.get("model")
-            model_label = (
-                (model_meta.get("name") if isinstance(model_meta, dict) else None)
-                or name
-                or pipe_id
-            )
-            title = time.strftime("%Y%m%d %H:%M") + f" {model_label}"
-            outcome, detail = await self._set_chat_title(meta.get("chat_id"), title)
-            if outcome == "gesetzt":
-                used.append(f"Titel gesetzt: {detail}")
-            elif outcome == "behalten":
-                used.append(f"Titel behalten: {detail}")
-            else:
-                used.append(f"Titel nicht gesetzt ({detail})")
+            await self._auto_title(__metadata__, name, pipe_id, used)
 
         # --- Prepend the model's system prompt permanently ---
         # Deliberately only here: the branches above (help, saving defaults,
@@ -3471,6 +3798,873 @@ in der Info-Zeile vermerkt.
             return "Zeitüberschreitung bei der Verbindung zu ComfyUI."
         except aiohttp.ClientError as e:
             return f"Verbindung zu ComfyUI fehlgeschlagen: {e}"
+
+    # ------------------------------------------------------------------
+    # Saved defaults and chat title, shared by image and audio (v0.17.0)
+    # ------------------------------------------------------------------
+
+    async def _defaults_reply(
+        self, user_id, pipe_id: str, name: str, wf: dict, h: dict, flags: dict,
+        defaults: dict,
+    ) -> str:
+        """A message of flags only saves them as defaults for this workflow.
+        (Moved out of _run in v0.17.0, unchanged.)"""
+        known = self._known_flags(h)
+        unknown = [k for k in flags if k not in known]
+        accepted = {k: v for k, v in flags.items() if k in known}
+
+        # A flag without a value resets exactly that entry
+        resets = [k for k, v in accepted.items() if not str(v).strip()]
+        notes: list[str] = []
+        for k in resets:
+            accepted.pop(k)
+            if defaults.pop(k, None) is not None:
+                notes.append(
+                    f"`--{k}` zurückgesetzt — es gilt wieder der Wert aus dem Workflow."
+                )
+            else:
+                notes.append(f"`--{k}` war nicht gesetzt — nichts zu ändern.")
+
+        # Validate the values so that errors show up when saving
+        # and not only at the next image
+        accepted, more = await self._normalize_standalone(wf, h, accepted)
+        notes += more
+        for k in list(accepted):
+            if re.fullmatch(r"lora\d+", k):
+                merged = self._merge_lora_value(defaults.get(k, ""), accepted[k])
+                if merged:
+                    accepted[k] = merged
+                else:
+                    accepted.pop(k)
+        defaults.update(accepted)
+        self._save_defaults(user_id, pipe_id, defaults)
+
+        if defaults:
+            lines = [
+                f"Vorgaben für **{name}** (gelten in allen Chats, "
+                "`--reset` löscht alle):",
+                "",
+            ]
+            lines += [f"- `--{k} {v}`".rstrip() for k, v in defaults.items()]
+        else:
+            lines = [f"Für **{name}** sind keine Vorgaben gespeichert."]
+        if notes:
+            lines += [""] + notes
+        if unknown:
+            lines += [
+                "",
+                "Unbekannt und nicht gespeichert: "
+                + ", ".join("--" + u for u in unknown),
+            ]
+        return "\n".join(lines)
+
+    def _merge_defaults(self, flags: dict, defaults: dict, command_flags: set) -> dict:
+        """Saved defaults under the message's flags; a bare flag (no value)
+        means "value from the workflow file" for this one job.
+        (Moved out of _run in v0.17.0, unchanged.)"""
+        bare = {
+            k
+            for k, v in flags.items()
+            if not str(v).strip() and k not in command_flags
+        }
+        if defaults:
+            merged = {**defaults, **flags}
+            for k in flags:
+                if k in bare:
+                    continue
+                if re.fullmatch(r"lora\d+", k) and k in defaults:
+                    merged[k] = self._merge_lora_value(defaults[k], flags[k])
+            flags = merged
+        flags = dict(flags)
+        for k in bare:
+            flags.pop(k, None)
+        return flags
+
+    async def _auto_title(self, metadata, name: str, pipe_id: str, used: list):
+        """Title "YYYYMMDD HH:MM <model>" for chats without typed text.
+        (Moved out of _run in v0.17.0, unchanged.)"""
+        meta = metadata or {}
+        # v0.16.2: OWUI passes the model entry as a dict today; tolerate
+        # a plain model id (string) as well instead of failing the job.
+        model_meta = meta.get("model")
+        model_label = (
+            (model_meta.get("name") if isinstance(model_meta, dict) else None)
+            or name
+            or pipe_id
+        )
+        title = time.strftime("%Y%m%d %H:%M") + f" {model_label}"
+        outcome, detail = await self._set_chat_title(meta.get("chat_id"), title)
+        if outcome == "gesetzt":
+            used.append(f"Titel gesetzt: {detail}")
+        elif outcome == "behalten":
+            used.append(f"Titel behalten: {detail}")
+        else:
+            used.append(f"Titel nicht gesetzt ({detail})")
+
+    # ------------------------------------------------------------------
+    # Audio workflows (v0.17.0)
+    # ------------------------------------------------------------------
+
+    async def _audio_run(
+        self,
+        body: dict,
+        raw: str,
+        __user__,
+        emitter,
+        metadata,
+        pipe_id: str,
+        wf: dict,
+        name: str,
+        h: dict,
+        user_valves,
+        _slot_ctx: dict,
+    ):
+        """One song (or --batch songs) from an ACE-Step workflow. The
+        message: tags as text, lyrics from the first line starting with
+        "[", flags anywhere outside the lyrics. Free mode - every value
+        comes from the workflow, saved defaults or the message."""
+        tags_part, lyrics = _split_lyrics(raw)
+        prompt, flags = self._parse_flags(tags_part)
+        user_id = (__user__ or {}).get("id")
+
+        if set(flags) & SERIES_FLAGS:
+            return "Serien (`--serie`, `--los`) gibt es für Audio-Workflows nicht."
+
+        defaults = self._load_defaults(user_id, pipe_id)
+        if "help" in flags or not raw.strip():
+            return self._describe_audio(name, h, wf, defaults)
+
+        if "reset" in flags:
+            self._save_defaults(user_id, pipe_id, {})
+            return f"Gespeicherte Vorgaben für **{name}** gelöscht."
+
+        listers = self._listers(h, wf)
+        listers.pop("loras", None)  # no LoRA listing in the audio path
+        wanted_lists = [k for k in flags if k in listers]
+        if wanted_lists:
+            return (
+                "Auswahllisten (" + ", ".join("--" + k for k in wanted_lists)
+                + ") gibt es für Audio-Workflows noch nicht."
+            )
+        command_flags = COMMAND_FLAGS | {"start"} | STYLE_COMMAND_FLAGS
+
+        # --- Style templates (v0.17.0 part 2) ---
+        is_admin = str((__user__ or {}).get("role", "")).lower() == "admin"
+        if "stile" in flags:
+            return self._style_list()
+        if "stil-zeigen" in flags:
+            return self._style_show(flags["stil-zeigen"] or flags.get("stil", ""))
+        if "stil-löschen" in flags:
+            return self._style_delete(
+                flags["stil-löschen"], "ja" in flags, is_admin
+            )
+        if "stil-speichern" in flags:
+            return await self._style_save(
+                wf, h, prompt, lyrics, flags, __user__, is_admin
+            )
+        style_key, style = None, None
+        if "stil" in flags:
+            style_key, style, err = self._style_pick(flags["stil"])
+            if err:
+                return err
+            if not lyrics and "start" not in flags:
+                return self._style_show(style_key)
+
+        stray = [k for k in ("überschreiben", "titel", "beschreibung", "ja") if k in flags]
+        if stray and not prompt and not lyrics and "start" not in flags:
+            return (
+                ", ".join("--" + k for k in stray)
+                + " gilt nur zusammen mit `--stil-speichern` oder `--stil-löschen` "
+                "— nichts gespeichert."
+            )
+        if not prompt and not lyrics and flags and "start" not in flags:
+            return await self._defaults_reply(
+                user_id, pipe_id, name, wf, h, flags, defaults
+            )
+        if not prompt and not lyrics and "start" not in flags:
+            return self._describe_audio(name, h, wf, defaults)
+
+        if lyrics and re.search(r"\(Text\b", lyrics):
+            return (
+                "Die Lyrics enthalten noch Platzhalter wie `(Text)`. Bitte erst "
+                "durch eigenen Text ersetzen — sonst singt das Modell die "
+                "Platzhalter oder lässt Abschnitte aus."
+            )
+
+        msg_flags = dict(flags)
+        # Layers, the last wins: workflow < saved defaults < style < message
+        style_flags = self._style_flags(style)
+        flags = self._merge_defaults(
+            flags, {**defaults, **style_flags}, command_flags
+        )
+        for k in command_flags & set(flags):
+            if k not in COMMAND_FLAGS:
+                flags.pop(k, None)  # start and the style commands
+
+        base = self.valves.comfy_url.rstrip("/")
+        used: list[str] = []
+        await self._emit(emitter, f"{name}: wird vorbereitet ...")
+
+        if not prompt:
+            await self._auto_title(metadata, name, pipe_id, used)
+        if style:
+            used.append(f"Stil: {style_key} ({style.get('title') or style_key})")
+            if not prompt and str(style.get("tags", "")).strip():
+                prompt = str(style["tags"]).strip()
+                tags_from_style = True
+            else:
+                tags_from_style = False
+        else:
+            tags_from_style = False
+
+        # The model's system prompt goes in front of the tags (as for images)
+        system_prompt, had_memory, had_summary = self._system_prompt(body)
+        if had_memory:
+            used.append("Gedächtnis-Block aus dem Systemprompt entfernt")
+        if had_summary:
+            used.append(
+                "Chat-Zusammenfassung (Context Compaction) aus dem Systemprompt entfernt"
+            )
+        if system_prompt:
+            prompt = (
+                f"{system_prompt.rstrip(' ,.')}, {prompt}" if prompt else system_prompt
+            )
+            used.append("Systemprompt vor die Tags gesetzt")
+
+        if prompt:
+            self._set(wf, h.get("prompt"), prompt)
+            used.append(
+                "Tags aus dem Stil" if tags_from_style and not system_prompt
+                else f"Tags: {_clip_middle(prompt, 160)}"
+            )
+        else:
+            used.append("Tags aus dem Workflow")
+        if lyrics:
+            if h.get("lyrics"):
+                self._set(wf, h["lyrics"], lyrics)
+                used.append(f"Lyrics: {len(lyrics.splitlines())} Zeilen")
+            else:
+                used.append("Lyrics ignoriert: der Workflow hat kein lyrics-Feld")
+        else:
+            used.append("Lyrics aus dem Workflow")
+
+        if self._extract_images(body):
+            used.append("Angehängtes Bild ignoriert (Audio-Workflow)")
+
+        # --- Seed: user valve or --seed; also the ACE encoder's own seed ---
+        seed = user_valves.seed
+        if "seed" in flags and str(flags["seed"]).lstrip("-").isdigit():
+            seed = int(flags["seed"])
+        if seed < 0:
+            seed = random.randint(0, 2**53)
+        has_seed = self._set(wf, h.get("seed"), seed)
+        for handle in h.get("seed_extra", []):
+            if handle != h.get("seed"):
+                has_seed = self._set(wf, handle, seed) or has_seed
+        if has_seed:
+            used.append(f"seed {seed}")
+
+        unknown = [k for k in flags if k not in self._known_flags(h)]
+        if unknown:
+            used.append(
+                "unbekannt und ignoriert: "
+                + ", ".join("--" + u for u in unknown)
+                + (
+                    " (ein „—“ oder „--“ in den Lyrics beginnt ein Kürzel und "
+                    "beendet die Lyrics)"
+                    if lyrics
+                    and any(
+                        u not in self._known_flags({**h, "audio": False})
+                        for u in unknown
+                    )
+                    else ""
+                )
+            )
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                flags, notes = await self._normalize(session, base, wf, h, flags)
+                used.extend(notes)
+                self._apply_audio(wf, h, flags, used)
+
+                # --- GPU slot at Alpaka, as for images ---
+                if self.valves.use_alpaka_proxy:
+                    slot_tag = str(
+                        (metadata or {}).get("chat_id")
+                        or f"comfy-{random.randint(10000, 99999)}"
+                    )
+                    slot_id, slot_err = await self._acquire_slot(
+                        emitter, name, slot_tag
+                    )
+                    if slot_err:
+                        return self._slot_error_text(slot_err)
+                    _slot_ctx["slot_id"] = slot_id
+                    _slot_ctx["hb_task"] = asyncio.create_task(
+                        self._heartbeat_loop(slot_id, _slot_ctx["state"])
+                    )
+
+                res = await self._render_job(
+                    session,
+                    base,
+                    wf,
+                    h,
+                    f"{name}:",
+                    emitter,
+                    user_id,
+                    fetch_status="Song wird abgeholt ...",
+                    audio=True,
+                )
+                used.extend(res["notes"])
+                if res["kind"] != "ok":
+                    return res["text"]
+
+                if _slot_ctx["state"].get("lost"):
+                    used.append(
+                        "Hinweis: die GPU-Slot-Lease war zwischenzeitlich verfallen "
+                        "(Alpaka neu gestartet?) — der Auftrag lief trotzdem weiter"
+                    )
+
+                await self._emit(emitter, "Fertig", done=True)
+                out = "\n\n".join(res["blocks"])
+                used.extend(self._audio_summary(wf, h))
+                # values the style replaced count as "overridden" as well
+                defaults_note = self._defaults_note(
+                    defaults, {**style_flags, **msg_flags}, user_valves
+                )
+                if defaults_note:
+                    used.append(defaults_note)
+                if user_valves.show_prompt and used:
+                    out += "\n\n---\n\n*" + " · ".join(used) + "*"
+                return out
+        except asyncio.TimeoutError:
+            return "Zeitüberschreitung bei der Verbindung zu ComfyUI."
+        except aiohttp.ClientError as e:
+            return f"Verbindung zu ComfyUI fehlgeschlagen: {e}"
+
+    # ------------------------------------------------------------------
+    # Style templates (v0.17.0 part 2)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _styles() -> tuple[dict, Optional[str]]:
+        """All templates from STYLES_FILE: (styles, error text)."""
+        data, err = _read_json(STYLES_FILE)
+        if err:
+            return {}, (
+                f"Die Stil-Datei `{STYLES_FILE}` ist fehlerhaft: {err}. Bitte die "
+                "Datei reparieren — die Pipe schreibt nicht hinein, solange sie "
+                "kaputt ist."
+            )
+        styles = data.get("styles", {})
+        if not isinstance(styles, dict):
+            return {}, f"Die Stil-Datei `{STYLES_FILE}` hat keinen Abschnitt \"styles\"."
+        return {k: v for k, v in styles.items() if isinstance(v, dict)}, None
+
+    def _style_pick(self, fragment: str):
+        """Name -> (key, template, error). Exact key, otherwise a unique
+        start of the key, otherwise a unique part of key or title."""
+        styles, err = self._styles()
+        if err:
+            return None, None, err
+        frag = _style_key(fragment)
+        if not frag:
+            return None, None, "Bitte einen Namen angeben, z. B. `--stil irish`. `--stile` listet alle."
+        if not styles:
+            return None, None, self._no_styles_text()
+        if frag in styles:
+            return frag, styles[frag], None
+        hits = [k for k in styles if k.startswith(frag)]
+        if not hits:
+            hits = [
+                k for k in styles
+                if frag in k or frag in _style_key(styles[k].get("title", ""))
+            ]
+        if len(hits) == 1:
+            return hits[0], styles[hits[0]], None
+        if not hits:
+            return None, None, (
+                f"Keine Stilvorlage passt auf `{fragment}`. `--stile` listet alle."
+            )
+        return None, None, (
+            f"`{fragment}` passt auf mehrere Stilvorlagen: "
+            + ", ".join(f"`{k}`" for k in sorted(hits))
+        )
+
+    @staticmethod
+    def _style_flags(style: Optional[dict]) -> dict:
+        """The template's flags as message flags (strings, known names only)."""
+        if not style or not isinstance(style.get("flags"), dict):
+            return {}
+        return {
+            k: str(v)
+            for k, v in style["flags"].items()
+            if k in STYLE_VALUE_FLAGS and str(v).strip()
+        }
+
+    @staticmethod
+    def _no_styles_text() -> str:
+        return (
+            f"Es gibt noch keine Stilvorlagen (`{STYLES_FILE}` fehlt oder ist leer). "
+            "Mit `--stil-speichern name` lässt sich aus einer Nachricht eine anlegen."
+        )
+
+    def _style_list(self) -> str:
+        styles, err = self._styles()
+        if err:
+            return err
+        if not styles:
+            return self._no_styles_text()
+        lines = [
+            f"**Stilvorlagen** ({len(styles)}):",
+            "",
+            "| Name | Titel | BPM | temperature |",
+            "| --- | --- | --- | --- |",
+        ]
+        for key in sorted(styles):
+            st = styles[key]
+            fl = self._style_flags(st)
+            title = str(st.get("title", "")).replace("|", "/")
+            lines.append(
+                f"| `{key}` | {title} | {fl.get('bpm', '–')} | {fl.get('temp', '–')} |"
+            )
+        lines += [
+            "",
+            "`--stil-zeigen name` zeigt eine Vorlage zum Kopieren, "
+            "`--stil name` mit eigenen Lyrics rechnet damit. Ein eindeutiger "
+            "Anfang des Namens genügt.",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _chip(text: str) -> str:
+        """Click-to-copy string in Open WebUI (inline code, CodespanToken).
+        Inline code cannot hold line breaks, so callers pass one line."""
+        text = " ".join(str(text).split()).replace("`", "'")
+        return f"`{text}`" if text else "–"
+
+    def _style_show(self, fragment: str) -> str:
+        """Template view: values and tags as click-to-copy strings, the
+        multi-line skeleton in a code block (Wolfgang, 2026-11-27)."""
+        key, st, err = self._style_pick(fragment)
+        if err:
+            return err
+        fl = self._style_flags(st)
+        lines = [f"**Stil {self._chip(key)}** – {st.get('title') or key}"]
+        if st.get("description"):
+            lines += ["", str(st["description"])]
+        if fl:
+            lines += [
+                "",
+                "**Werte** (gelten mit `--stil` automatisch): "
+                + self._chip(" ".join(f"--{k} {v}" for k, v in fl.items())),
+            ]
+        lines += [
+            "",
+            "**Tags** (gelten automatisch, wenn du keine eigenen schreibst):",
+            "",
+            self._chip(st.get("tags", "")),
+        ]
+        # Skeleton plus --stil in ONE code block: inline code cannot hold
+        # line breaks (marked turns them into spaces), and the skeleton
+        # must be copyable in one go (Wolfgang, 2026-11-27)
+        lyrics = str(st.get("lyrics", "")).strip() or "[Verse 1]\n(Text)"
+        lines += [
+            "",
+            "**Zum Kopieren** — Platzhalter `(Text)` durch eigene Zeilen "
+            "ersetzen und abschicken:",
+            "",
+            "```",
+            f"{lyrics}\n\n--stil {key}",
+            "```",
+        ]
+        changed = st.get("changed") or {}
+        if changed:
+            lines += [
+                "",
+                f"*Zuletzt geändert: {changed.get('at', '?')} von {changed.get('by', '?')}*",
+            ]
+        return "\n".join(lines)
+
+    async def _style_save(
+        self, wf: dict, h: dict, prompt: str, lyrics: str, flags: dict,
+        user: Optional[dict], is_admin: bool,
+    ) -> str:
+        """--stil-speichern name: tags, lyrics and music flags of this
+        message become a template. With --stil other the message only
+        changes a copy of that template. Everyone may create; replacing
+        needs --überschreiben and the admin role."""
+        key = _style_key(flags.get("stil-speichern", ""))
+        if not key:
+            return "Bitte einen Namen angeben: `--stil-speichern mein-stil`"
+        if len(key) > STYLE_NAME_MAX:
+            return f"Der Name ist zu lang (höchstens {STYLE_NAME_MAX} Zeichen)."
+        if key in STYLE_COMMAND_FLAGS:
+            return f"`{key}` ist als Name nicht möglich."
+
+        base: dict = {}
+        base_key = None
+        if str(flags.get("stil", "")).strip():
+            base_key, base, err = self._style_pick(flags["stil"])
+            if err:
+                return err
+        values = self._style_flags(base)
+        for k in STYLE_VALUE_FLAGS:
+            if k in flags:
+                if str(flags[k]).strip():
+                    values[k] = str(flags[k]).strip()
+                else:
+                    values.pop(k, None)  # bare flag: drop it from the copy
+        tags = prompt.strip() or str(base.get("tags", "")).strip()
+        if not tags:
+            return (
+                "Eine Stilvorlage braucht Tags: den Text vor den Lyrics, z. B.\n\n"
+                "`Irish folk pub song, male tenor, fiddle --stil-speichern irish`"
+            )
+        lyrics = lyrics.strip() or str(base.get("lyrics", "")).strip()
+
+        values, notes = await self._normalize_standalone(wf, h, values)
+        values = {k: str(v) for k, v in values.items() if k in STYLE_VALUE_FLAGS}
+        title = str(flags.get("titel", "")).strip() or str(base.get("title", "")).strip()
+        description = (
+            str(flags.get("beschreibung", "")).strip()
+            or str(base.get("description", "")).strip()
+        )
+        who = (user or {}).get("name") or (user or {}).get("id") or "?"
+        entry = {
+            "title": title or key,
+            "description": description,
+            "tags": tags,
+            "lyrics": lyrics,
+            "flags": values,
+            "changed": {"at": time.strftime("%Y-%m-%d %H:%M"), "by": who},
+        }
+        overwrite = "überschreiben" in flags
+        outcome: dict = {}
+
+        def change(data: dict):
+            styles = data.setdefault("styles", {})
+            data.setdefault("version", 1)
+            if key in styles:
+                if not overwrite:
+                    outcome["state"] = "exists"
+                    return None
+                if not is_admin:
+                    outcome["state"] = "forbidden"
+                    return None
+                outcome["state"] = "replaced"
+            else:
+                outcome["state"] = "created"
+            styles[key] = entry
+            return True
+
+        try:
+            _update_json(STYLES_FILE, change, keep_broken=True)
+        except ValueError as e:
+            return f"Nicht gespeichert — die Stil-Datei ist fehlerhaft: {e}"
+        except OSError as e:
+            return f"Nicht gespeichert — die Stil-Datei ist nicht beschreibbar: {e}"
+
+        state = outcome.get("state")
+        if state == "exists":
+            return (
+                f"Die Stilvorlage `{key}` gibt es schon. Ersetzen dürfen nur Admins, "
+                f"mit `--stil-speichern {key} --überschreiben`. Sonst bitte einen "
+                "anderen Namen wählen."
+            )
+        if state == "forbidden":
+            return f"Die Stilvorlage `{key}` ersetzen dürfen nur Admins."
+        lines = [
+            f"Stilvorlage `{key}` "
+            + ("ersetzt." if state == "replaced" else "angelegt.")
+            + (f" (Kopie von `{base_key}`)" if base_key and base_key != key else "")
+        ]
+        lines.append(
+            "Werte: " + (" ".join(f"`--{k} {v}`" for k, v in values.items()) or "keine")
+        )
+        lines.append(
+            f"Lyrics: {len(lyrics.splitlines())} Zeilen" if lyrics else "Lyrics: keine"
+        )
+        if notes:
+            lines += [""] + notes
+        unknown = [
+            k for k in flags
+            if k not in STYLE_VALUE_FLAGS and k not in STYLE_COMMAND_FLAGS
+        ]
+        if unknown:
+            lines += [
+                "",
+                "Nicht in die Vorlage übernommen: "
+                + ", ".join("--" + u for u in unknown),
+            ]
+        lines += ["", f"Anschauen: `--stil-zeigen {key}`"]
+        return "\n".join(lines)
+
+    def _style_delete(self, fragment: str, confirmed: bool, is_admin: bool) -> str:
+        if not is_admin:
+            return "Stilvorlagen löschen dürfen nur Admins."
+        key, st, err = self._style_pick(fragment)
+        if err:
+            return err
+        if not confirmed:
+            return (
+                f"Stilvorlage `{key}` ({st.get('title') or key}) wirklich löschen? "
+                f"Zur Bestätigung abschicken: `--stil-löschen {key} --ja`"
+            )
+
+        def change(data: dict):
+            styles = data.get("styles", {})
+            if key not in styles:
+                return None
+            del styles[key]
+            return True
+
+        try:
+            done = _update_json(STYLES_FILE, change, keep_broken=True)
+        except (ValueError, OSError) as e:
+            return f"Nicht gelöscht: {e}"
+        return f"Stilvorlage `{key}` gelöscht." if done else f"`{key}` war schon weg."
+
+    def _apply_audio(self, wf: dict, h: dict, flags: dict, used: list):
+        """Write the (validated) audio flags into the workflow: encoder
+        fields, --dauer also into the latent, --batch, --format/--qualität,
+        --steps/--cfg of the sampler and PIPE_ markers. User valves for
+        images (steps, batch) deliberately do not apply here."""
+        enc = h.get("audio_encoder")
+        for flag, field in AUDIO_ENCODER_FIELDS.items():
+            if flag not in flags:
+                continue
+            inputs = wf[enc]["inputs"] if enc else {}
+            if field not in inputs or isinstance(inputs.get(field), list):
+                used.append(
+                    f"--{flag}: Feld `{field}` fehlt im Encoder oder ist verbunden "
+                    "— ignoriert"
+                )
+                continue
+            inputs[field] = self._coerce(str(flags[flag]), inputs[field])
+
+        lat = wf[h["audio_latent"]]["inputs"] if h.get("audio_latent") else None
+        if "dauer" in flags and lat is not None:
+            if "seconds" in lat and not isinstance(lat["seconds"], list):
+                lat["seconds"] = self._coerce(str(flags["dauer"]), lat["seconds"])
+        if "batch" in flags:
+            if lat is None or "batch_size" not in lat:
+                used.append("--batch: der Workflow hat keinen Audio-Latent-Knoten")
+            else:
+                wanted = int(float(str(flags["batch"])))
+                cap = max(1, self.valves.max_batch_audio)
+                lat["batch_size"] = min(wanted, cap)
+                if wanted > cap:
+                    used.append(
+                        f"--batch {wanted}: höchstens {cap} (Obergrenze "
+                        "max_batch_audio in den Admin-Valves)"
+                    )
+
+        # --- --format / --qualität ---
+        quality_text = str(flags.get("qualität", "")).strip()
+        quality = quality_text
+        if quality.lower() == "v0":
+            quality = "V0"
+        elif quality.isdigit():
+            quality += "k"
+        else:
+            quality = quality.lower()
+        outs = h.get("audio_outputs", [])
+        advanced = [n for n in outs if wf[n].get("class_type") == "SaveAudioAdvanced"]
+        if "format" in flags and not advanced:
+            used.append(
+                "--format wirkt nur mit dem Knoten SaveAudioAdvanced (Save Audio "
+                "(Advanced)) — ignoriert"
+            )
+        for nid in advanced:
+            inputs = wf[nid]["inputs"]
+            if "format" in flags:
+                inputs["format"] = flags["format"]
+            if "format" not in flags and not quality_text:
+                continue
+            fmt = str(inputs.get("format", "flac"))
+            if fmt not in AUDIO_QUALITY:
+                inputs.pop("format.quality", None)
+                if quality_text:
+                    used.append(f"--qualität: bei {fmt} ohne Wirkung")
+                continue
+            allowed = AUDIO_QUALITY[fmt]
+            current = inputs.get("format.quality")
+            if quality_text and quality in allowed:
+                inputs["format.quality"] = quality
+            else:
+                if quality_text:
+                    used.append(
+                        f"--qualität {quality_text}: bei {fmt} erlaubt sind "
+                        + ", ".join(allowed)
+                    )
+                inputs["format.quality"] = current if current in allowed else allowed[0]
+        for nid in outs:
+            fmt = AUDIO_QUALITY_NODES.get(wf[nid].get("class_type", ""))
+            if fmt and quality_text and "quality" in wf[nid]["inputs"]:
+                if quality in AUDIO_QUALITY[fmt]:
+                    wf[nid]["inputs"]["quality"] = quality
+                else:
+                    used.append(
+                        f"--qualität {quality_text}: bei {fmt} erlaubt sind "
+                        + ", ".join(AUDIO_QUALITY[fmt])
+                    )
+
+        # --- Sampler steps/cfg: only from flags ---
+        if str(flags.get("steps", "")).isdigit() and int(flags["steps"]) > 0:
+            if self._set(wf, h.get("steps"), int(flags["steps"])):
+                used.append(f"{flags['steps']} Schritte")
+        if "cfg" in flags:
+            try:
+                val = float(str(flags["cfg"]).replace(",", "."))
+            except ValueError:
+                val = None
+            if val is not None and self._set(wf, h.get("cfg"), val):
+                used.append(f"cfg {val}")
+
+        # --- PIPE_ markers (file names were matched in _normalize) ---
+        for marker_name, handle in h["markers"].items():
+            if marker_name not in flags:
+                continue
+            current = wf[handle[0]]["inputs"][handle[1]]
+            if isinstance(current, str) and current.lower().endswith(MODEL_EXTS):
+                value = str(flags[marker_name]).strip()
+            else:
+                value = self._coerce(str(flags[marker_name]), current)
+            self._set(wf, handle, value)
+            used.append(f"{marker_name}: {value}")
+
+    def _audio_summary(self, wf: dict, h: dict) -> list:
+        """Effective music values for the info line."""
+        parts: list[str] = []
+        enc = h.get("audio_encoder")
+        if enc:
+            inp = wf[enc]["inputs"]
+            for label, field in (
+                ("BPM", "bpm"),
+                ("Tonart", "keyscale"),
+                ("Takt", "timesignature"),
+                ("Sprache", "language"),
+                ("Dauer", "duration"),
+                ("temperature", "temperature"),
+                ("LM-cfg", "cfg_scale"),
+            ):
+                val = inp.get(field)
+                if val is None or isinstance(val, list):
+                    continue
+                if field == "duration":
+                    parts.append(f"Dauer {val:g} s" if isinstance(val, (int, float)) else f"Dauer {val}")
+                else:
+                    parts.append(f"{label} {val}")
+        lat = wf[h["audio_latent"]]["inputs"] if h.get("audio_latent") else {}
+        if isinstance(lat.get("batch_size"), int) and lat["batch_size"] > 1:
+            parts.append(f"{lat['batch_size']} Songs")
+        for nid in h.get("audio_outputs", []):
+            inp = wf[nid]["inputs"]
+            ctype = wf[nid].get("class_type", "")
+            fmt = inp.get("format") or {"SaveAudio": "flac", "SaveAudioMP3": "mp3", "SaveAudioOpus": "opus"}.get(ctype)
+            qual = inp.get("format.quality") or inp.get("quality")
+            if fmt:
+                parts.append(f"Format {fmt}" + (f" {qual}" if qual else ""))
+        return parts
+
+    def _audio_block(self, filename: str, data: bytes, url: Optional[str]) -> str:
+        """Player + download link. Open WebUI turns an audio tag inside an
+        HTML block into a player and reads the address from the text
+        BETWEEN the tags, not from src (HTMLToken.svelte; tested
+        2026-11-26). Without the div the line counts as a paragraph and the
+        tags show as text."""
+        if url:
+            return f"<div><audio>{url}</audio></div>\n\n[{filename}]({url})"
+        if len(data) <= AUDIO_INLINE_MAX:
+            b64 = base64.b64encode(data).decode()
+            return f"<div><audio>data:{_mime_for(filename)};base64,{b64}</audio></div>"
+        return (
+            f"**{filename}** konnte nicht in der Dateiablage gespeichert werden und "
+            f"ist zum Einbetten zu groß ({len(data) // (1024 * 1024)} MB). Die Datei "
+            "liegt bei ComfyUI im Ausgabeordner."
+        )
+
+    def _describe_audio(self, name: str, h: dict, wf: dict, defaults: dict) -> str:
+        """--help for audio workflows."""
+        enc = h.get("audio_encoder")
+        lines = [f"**{name}** – Audio-Workflow, erkannte Stellhebel:", ""]
+        lines.append(
+            f"- Tags: Knoten {h['prompt'][0]} (`{h['prompt'][1]}`)"
+            if h.get("prompt")
+            else "- Tags: NICHT GEFUNDEN"
+        )
+        lines.append(
+            f"- Lyrics: Knoten {h['lyrics'][0]}" if h.get("lyrics") else "- Lyrics: -"
+        )
+        lines.append(f"- Seed: Knoten {h['seed'][0]}" if h.get("seed") else "- Seed: -")
+        if h.get("audio_latent"):
+            lines.append(f"- Länge/Anzahl: Latent Knoten {h['audio_latent']}")
+        for nid in h.get("audio_outputs", []):
+            inp = wf[nid]["inputs"]
+            fmt = inp.get("format")
+            lines.append(
+                f"- Ausgabe: Knoten {nid} ({wf[nid].get('class_type', '?')}"
+                + (f", {fmt}" if fmt else "")
+                + ")"
+            )
+        lines += [
+            "",
+            "**Nachricht:** Tags als normaler Text, die Lyrics ab der ersten Zeile, "
+            "die mit `[` beginnt (z. B. `[Verse 1 - Lead Vocal]`). Kürzel davor oder "
+            "danach. `--` und „—“ beginnen überall ein Kürzel, auch in den Lyrics.",
+            "Ohne Tags oder Lyrics gelten die Werte aus dem Workflow; `--start` "
+            "rechnet dann mit diesen Werten (eine Nachricht nur aus Kürzeln "
+            "speichert sie sonst als Vorgaben).",
+            "",
+            "| Kürzel | Wirkung |",
+            "| --- | --- |",
+        ]
+        enc_inputs = wf[enc]["inputs"] if enc else {}
+        rows = [
+            ("bpm", "`--bpm 120`", "Tempo"),
+            ("tonart", "`--tonart D major`", "Tonart (`keyscale`)"),
+            ("takt", "`--takt 3`", "Takt (`timesignature`: 2, 3, 4, 6)"),
+            ("sprache", "`--sprache de`", "Sprache der Lyrics"),
+            ("dauer", "`--dauer 210`", "Länge in Sekunden (Encoder und Latent)"),
+            ("temp", "`--temp 0.6`", "temperature des Sprachmodells"),
+            ("lm-cfg", "`--lm-cfg 2`", "`cfg_scale` am Encoder"),
+            ("top-p", "`--top-p 0.9`", "`top_p` am Encoder"),
+        ]
+        for flag, example, text in rows:
+            field = AUDIO_ENCODER_FIELDS[flag]
+            if field in enc_inputs and not isinstance(enc_inputs[field], list):
+                lines.append(f"| {example} | {text}, im Workflow: {enc_inputs[field]} |")
+        lines += [
+            f"| `--batch 2` | mehrere Songs auf einmal (höchstens {self.valves.max_batch_audio}) |",
+            "| `--format mp3` | flac, mp3 oder opus (nur SaveAudioAdvanced) |",
+            "| `--qualität 320k` | mp3: V0, 128k, 320k · opus: 64k bis 320k |",
+            "| `--seed 42` | fester Seed |",
+            "| `--steps 10` / `--cfg 1` | Sampler |",
+            "| `--start` | mit den Werten aus dem Workflow rechnen |",
+            "| `--reset` | gespeicherte Vorgaben löschen |",
+            "",
+            "**Stilvorlagen** (gelten für alle Benutzer; Reihenfolge: Workflow < "
+            "Vorgaben < Stil < Nachricht):",
+            "",
+            "| Kürzel | Wirkung |",
+            "| --- | --- |",
+            "| `--stile` | alle Vorlagen auflisten |",
+            "| `--stil-zeigen irish` | Tags, Werte und Lyrics-Gerüst zum Kopieren |",
+            "| `--stil irish` | mit eigenen Lyrics: rechnet mit der Vorlage; ohne Lyrics: zeigt sie |",
+            "| `--stil irish --start` | ohne eigene Lyrics mit den Lyrics aus dem Workflow rechnen |",
+            "| `--stil-speichern name` | Tags, Lyrics und Werte dieser Nachricht als Vorlage (mit `--stil x`: als geänderte Kopie); `--titel …`, `--beschreibung …` optional |",
+            "| `--stil-speichern name --überschreiben` | vorhandene Vorlage ersetzen (nur Admins) |",
+            "| `--stil-löschen name` | Vorlage löschen, mit Rückfrage `--ja` (nur Admins) |",
+        ]
+        for marker_name in h["markers"]:
+            lines.append(f"| `--{marker_name}` | Marker-Knoten |")
+        if defaults:
+            lines += ["", "**Gespeicherte Vorgaben:** " + " ".join(
+                f"`--{k} {v}`".replace(" `", "`") if not str(v).strip() else f"`--{k} {v}`"
+                for k, v in defaults.items()
+            )]
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------
     # Building blocks shared by single image and series (v0.14.0)
@@ -3769,7 +4963,9 @@ in der Info-Zeile vermerkt.
             return ""
         parts = []
         for k, v in defaults.items():
-            if k in msg_flags and str(msg_flags[k]) != str(v):
+            if k in msg_flags and not str(msg_flags[k]).strip():
+                parts.append(f"--{k} aus dem Workflow (Vorgabe {v} übersteuert)")
+            elif k in msg_flags and str(msg_flags[k]) != str(v):
                 parts.append(f"--{k} {msg_flags[k]} (Vorgabe {v} übersteuert)".rstrip())
             else:
                 parts.append(f"--{k} {v}".rstrip())
@@ -3872,6 +5068,7 @@ in der Info-Zeile vermerkt.
         emitter,
         user_id,
         fetch_status: str = "Bilder werden abgeholt ...",
+        audio: bool = False,
     ) -> dict:
         """Submit one prepared workflow, wait for it, fetch the images.
         Shared by single image and series (v0.14.0). Never returns with a
@@ -4023,7 +5220,8 @@ in der Info-Zeile vermerkt.
 
             images = []
             for out in outputs.values():
-                for key in ("images", "result", "ui_images"):
+                # v0.17.0: "audio" = SaveAudio* results (ComfyUI's SavedAudios)
+                for key in ("images", "result", "ui_images", "audio"):
                     entries = out.get(key) or []
                     if isinstance(entries, dict):
                         entries = entries.get("images") or []
@@ -4045,14 +5243,19 @@ in der Info-Zeile vermerkt.
                 if not outputs:
                     hint = (
                         "\n\nComfyUI hat gar keine Ausgaben gemeldet. Das passiert, wenn der "
-                        "Workflow keinen SaveImage- oder PreviewImage-Knoten enthält oder wenn "
-                        "der Ausgabezweig im Export deaktiviert (bypassed) war."
+                        + (
+                            "Workflow keinen SaveAudio-Knoten enthält"
+                            if audio
+                            else "Workflow keinen SaveImage- oder PreviewImage-Knoten enthält"
+                        )
+                        + " oder wenn der Ausgabezweig im Export deaktiviert (bypassed) war."
                     )
+                what = "keinen Song" if audio else "kein Bild"
                 return {
                     "kind": "error",
-                    "short": "kein Bild",
+                    "short": what,
                     "text": (
-                        "ComfyUI ist durchgelaufen, hat aber kein Bild zurückgegeben."
+                        f"ComfyUI ist durchgelaufen, hat aber {what} zurückgegeben."
                         f"{hint}\n\nGemeldete Ausgaben je Knoten:\n\n```\n"
                         f"{_clip_middle(json.dumps(detail, indent=1, ensure_ascii=False), 1500)}\n```"
                         + _RESET_HINT
@@ -4071,6 +5274,16 @@ in der Info-Zeile vermerkt.
                 }
                 async with session.get(f"{base}/view", params=params) as resp:
                     data = await resp.read()
+
+                if Path(img["filename"]).suffix.lower() in AUDIO_EXTS:
+                    # v0.17.0: audio always goes to the file storage - the
+                    # player loads it from Open WebUI itself (same site; a
+                    # ComfyUI address is refused as cross-site with 403)
+                    url, err = await self._store_image(data, img["filename"], user_id)
+                    if err and not store_error:
+                        store_error = err
+                    blocks.append(self._audio_block(img["filename"], data, url))
+                    continue
 
                 url = None
                 if self.valves.store_images_as_files:

@@ -1,0 +1,202 @@
+{
+ "version": 1,
+ "styles": {
+  "fun-punk": {
+   "title": "Die Ärzte – Fun-Punk",
+   "description": "Schneller, selbstironischer Punkrock im Trio-Sound, mit Gang-Vocals im Refrain und einem gesprochenen Seitenhieb in der Bridge. Getestet: funktioniert ohne Änderungen.",
+   "tags": "German Punk Rock: A fast, energetic, humorous German punk-rock song played by a tight three-piece band: driving overdriven electric guitars with power chords, a punchy melodic bass line and fast, tight rock drums. Cheeky, self-ironic male lead vocal, clear and in tune, with a playful, slightly mocking delivery and lots of attitude, joined by loud gang-shouted backing vocals in the chorus. Catchy, singable pop-punk melodies, short guitar breaks, raw but polished studio production, witty and rebellious mood.",
+   "lyrics": "[Intro - Guitar & Drums Count-In]\n\n[Verse 1 - Lead Vocal]\n(Text)\n\n[Pre-Chorus - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Gang Vocals]\n(Text)\n\n[Verse 2 - Lead Vocal]\n(Text)\n\n[Pre-Chorus - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Gang Vocals]\n(Text)\n\n[Short Instrumental - Guitar Solo]\n\n[Bridge - Spoken Vocal, ironic]\n(Text)\n\n[Chorus - Lead Vocal & Gang Vocals]\n(Text)\n\n[Outro - Abrupt Ending]",
+   "flags": {
+    "bpm": "172",
+    "takt": "4",
+    "tonart": "E major",
+    "dauer": "180",
+    "temp": "0.85",
+    "sprache": "de"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "stadion-poprock": {
+   "title": "Coldplay – Stadion-Poprock",
+   "description": "Intimer Beginn mit Klavier, Steigerung bis zum euphorischen Finale mit Falsett und „oh-oh-oh“-Chören. Getestet: funktioniert ohne Änderungen.",
+   "tags": "Anthemic Pop Rock: A soaring, uplifting stadium pop-rock song that starts intimate and builds to a euphoric climax. Ringing piano chords, shimmering delay-drenched electric guitars, warm synth pads and a steady, building four-on-the-floor kick with big open drums. Gentle, emotional male tenor lead vocal, clear and perfectly in tune, moving into a soft falsetto in the chorus, with wordless \"oh-oh-oh\" crowd-style backing vocals. Wide, polished, reverb-rich production, hopeful and euphoric.",
+   "lyrics": "[Intro - Piano Chords]\n\n[Verse 1 - Lead Vocal, soft]\n(Text)\n\n[Pre-Chorus - Lead Vocal, building]\n(Text)\n\n[Chorus - Lead Vocal, falsetto]\n(Text)\n\n[Verse 2 - Lead Vocal]\n(Text)\n\n[Pre-Chorus - Lead Vocal, building]\n(Text)\n\n[Chorus - Lead Vocal, falsetto]\n(Text)\n\n[Bridge - Lead Vocal, quiet]\n(Text)\n\n[Build-Up - Drums & Guitars swelling]\n\n[Final Chorus - Lead Vocal & Crowd Vocals \"oh-oh-oh\"]\n(Text)\n\n[Outro - Piano fading]",
+   "flags": {
+    "bpm": "124",
+    "takt": "4",
+    "tonart": "F major",
+    "dauer": "240",
+    "temp": "0.85",
+    "sprache": "en"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "kabarett": {
+   "title": "Kabarett-Chanson, Berlin 1920er",
+   "description": "Nachtclub-Couplet mit kleiner Kabarettkapelle und divenhafter Sängerin, die zwischen lästerndem Sprechgesang und großem Refrain wechselt. Getestet: Das Spoken Intro aus v1 ist gestrichen („half-spoken“ ergab dort nur Flüstern); „half-spoken“ in Verse 3 funktioniert.",
+   "tags": "Weimar Cabaret Chanson: A theatrical 1920s Berlin nightclub cabaret song full of sharp political satire. A small cabaret band of honky-tonk upright piano, muted trumpet, clarinet, banjo, tuba and brushed drums plays a swaying foxtrot rhythm. Sultry, smoky female diva vocal with a low alto, clear and in tune, dramatic and ironic, alternating between half-spoken storytelling and full sung melody, with rolled R's, mocking asides and theatrical pauses. Warm vintage recording atmosphere, witty, biting and decadent.",
+   "lyrics": "[Intro - Piano & Muted Trumpet]\n\n[Verse 1 - Diva Vocal, storytelling]\n(Text)\n\n[Chorus - Diva Vocal, full voice]\n(Text)\n\n[Verse 2 - Diva Vocal, mocking]\n(Text)\n\n[Chorus - Diva Vocal, full voice]\n(Text)\n\n[Short Instrumental - Clarinet Solo]\n\n[Verse 3 - Diva Vocal, half-spoken, biting punchline]\n(Text)\n\n[Final Chorus - Diva Vocal, dramatic slowdown]\n(Text)\n\n[Outro - Piano Final Chord]",
+   "flags": {
+    "bpm": "112",
+    "takt": "4",
+    "tonart": "D minor",
+    "dauer": "210",
+    "temp": "0.85",
+    "sprache": "de"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "trip-hop": {
+   "title": "Björk (Army of Me / Enjoy) – Industrial Trip-Hop",
+   "description": "Langsamer, schwerer Breakbeat unter einem verzerrten, bedrohlichen Bassriff, dazu Bläserstöße und eine Stimme zwischen Flüstern und Schrei. Getestet: Die Bridge-Angabe aus v1 blieb instrumental; mit der Formulierung in der Gliederung wird sie gesungen. Die Schreibweise „intensly“ entspricht dem Test.",
+   "tags": "Industrial Trip-Hop: A dark, menacing industrial trip-hop song with a slow, heavy, stomping breakbeat and a massive, distorted, grinding synth bass riff that repeats like a threat. Ominous brass stabs, eerie organ, metallic percussion and dense, gritty electronic textures. Expressive, idiosyncratic female lead vocal, clear and in tune, with dramatic dynamic shifts from breathy whispers to fierce, powerful cries, defiant and intense. Claustrophobic, punchy, heavily compressed production, aggressive yet hypnotic.",
+   "lyrics": "[Intro - Distorted Bass Riff & Breakbeat]\n\n[Verse 1 - Lead Vocal, restrained]\n(Text)\n\n[Chorus - Lead Vocal, powerful]\n(Text)\n\n[Verse 2 - Lead Vocal, whispered]\n(Text)\n\n[Chorus - Lead Vocal, powerful]\n(Text)\n\n[Short Instrumental - Brass Stabs & Bass Riff]\n\n[Bridge - Lead Vocal intensly crying]\n(Text)\n\n[Chorus - Lead Vocal, powerful]\n(Text)\n\n[Outro - Bass Riff fading]",
+   "flags": {
+    "bpm": "85",
+    "takt": "4",
+    "tonart": "C minor",
+    "dauer": "230",
+    "temp": "0.85",
+    "sprache": "en"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "hamburger-schule": {
+   "title": "Tocotronic – Hamburger Schule",
+   "description": "Melancholischer, literarischer Indie-Rock mit schrammelnden Gitarren und einer ruhigen, leicht distanzierten Stimme, die mehr erzählt als singt. Getestet: funktioniert ohne Änderungen.",
+   "tags": "German Indie Rock: A melancholic, literate German indie-rock song in the tradition of the Hamburg school. Jangly and fuzzy electric guitars, a steady, simple rock beat, a melodic bass line and occasional warm organ and string swells. Calm, slightly detached male baritone lead vocal, clear and in tune, delivering poetic, ironic lyrics in a relaxed, almost conversational sing-speak, with occasional layered harmonies. Raw yet warm analog production, wistful, intellectual and quietly rebellious.",
+   "lyrics": "[Intro - Jangly Guitars]\n\n[Verse 1 - Lead Vocal]\n(Text)\n\n[Verse 2 - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Harmonies]\n(Text)\n\n[Verse 3 - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Harmonies]\n(Text)\n\n[Short Instrumental - Fuzzy Guitar Solo]\n\n[Bridge - Lead Vocal, quiet]\n(Text)\n\n[Chorus - Lead Vocal & Harmonies]\n(Text)\n\n[Outro - Guitar Feedback & Organ fading]",
+   "flags": {
+    "bpm": "112",
+    "takt": "4",
+    "tonart": "A minor",
+    "dauer": "240",
+    "temp": "0.6",
+    "sprache": "de"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "trance": {
+   "title": "Above & Beyond – Uplifting Trance",
+   "description": "Emotionaler Trance mit treibendem Beat, Klavier-Breakdown und großem Supersaw-Drop; der Gesang trägt Strophe, Refrain und Breakdown. Getestet: Bei 0.85 kamen ständig schiefe Passagen und chromatische Tonleitern, daher 0.6.",
+   "tags": "Uplifting Trance: An emotional, euphoric progressive trance anthem with a driving four-on-the-floor kick, a rolling offbeat bassline and shimmering arpeggiated synths. A long, emotional breakdown with soft piano chords and lush pads builds into a soaring supersaw lead melody and a huge, uplifting drop. Warm, heartfelt female lead vocal, clear and perfectly in tune, with airy, reverb-rich harmonies. Clean, wide, powerful club production, melancholic and hopeful at the same time.",
+   "lyrics": "[Intro - Kick & Bassline]\n\n[Verse 1 - Female Vocal]\n(Text)\n\n[Build-Up - Arpeggiated Synths rising]\n\n[Chorus - Female Vocal]\n(Text)\n\n[Instrumental - Supersaw Lead Melody]\n\n[Breakdown - soft Piano & Female Vocal]\n(Text)\n\n[Build-Up - Snare Roll & Risers]\n\n[Drop - Supersaw Lead Melody, euphoric]\n\n[Chorus - Female Vocal]\n(Text)\n\n[Outro - Kick & Bassline]",
+   "flags": {
+    "bpm": "130",
+    "takt": "4",
+    "tonart": "F minor",
+    "dauer": "300",
+    "temp": "0.6",
+    "sprache": "en"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "klavierballade": {
+   "title": "Grönemeyer – Klavierballade",
+   "description": "Spärliches Klavier am Anfang, das zum orchestralen Höhepunkt anwächst; die Stimme gepresst, abgehackt phrasiert und verletzlich-intensiv. Getestet: funktioniert ohne Änderungen; 0.85 ging vereinzelt, die Tendenz geht klar zu niedrigeren Werten.",
+   "tags": "German Piano Ballad: An intimate, deeply emotional German piano ballad that grows into a big orchestral climax. Sparse grand piano at the start, later joined by warm strings, soft bass, gentle drums and a swelling arrangement. Raw, passionate male lead vocal, clear and in tune, with a distinctive pressed, slightly rough timbre, clipped and emphatic phrasing and vulnerable intensity, rising from tender to powerful. Warm, natural production with a lot of space, heartfelt, melancholic and comforting.",
+   "lyrics": "[Intro - Solo Piano]\n\n[Verse 1 - Lead Vocal, tender]\n(Text)\n\n[Verse 2 - Lead Vocal, tender]\n(Text)\n\n[Chorus - Lead Vocal, emotional]\n(Text)\n\n[Verse 3 - Lead Vocal, strings entering]\n(Text)\n\n[Chorus - Lead Vocal, emotional]\n(Text)\n\n[Bridge - Lead Vocal, powerful]\n(Text)\n\n[Final Chorus - Lead Vocal, full orchestra]\n(Text)\n\n[Outro - Solo Piano]",
+   "flags": {
+    "bpm": "72",
+    "takt": "4",
+    "tonart": "D major",
+    "dauer": "270",
+    "temp": "0.6",
+    "sprache": "de"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "pop-rap": {
+   "title": "Cro – Pop-Rap",
+   "description": "Sonniger, entspannter Mix aus Rap-Strophen und gesungener Pop-Hook über einem lockeren Beat mit Gitarrenloop. Getestet: Strophen mit ausreichend Text füllen und Wiederholungen ausschreiben, bei Bedarf Strophen duplizieren. Bei niedriger temperature ersetzte es Zeilen durch „lalala“; 1.0 war durchgängig besser.",
+   "tags": "German Pop Rap: A sunny, laid-back German pop-rap song with a relaxed summer vibe. A bouncy, mellow hip-hop beat with crisp snares, warm bass, a catchy clean guitar loop and light piano. Relaxed, playful young male vocal that switches between smooth, melodic rap verses and a catchy sung pop chorus, clear and in tune, with layered vocal harmonies and ad-libs. Clean, modern, radio-friendly production, carefree, charming and feel-good.",
+   "lyrics": "[Intro - Guitar Loop & Ad-Libs]\n\n[Verse 1 - Rap Vocal]\n(Text, ausreichend lang)\n\n[Pre-Chorus - Sung Vocal]\n(Text)\n\n[Chorus - Sung Vocal, catchy]\n(Text)\n\n[Verse 2 - Rap Vocal]\n(Text, ausreichend lang)\n\n[Pre-Chorus - Sung Vocal]\n(Text)\n\n[Chorus - Sung Vocal, catchy]\n(Text)\n\n[Bridge - Sung Vocal, soft]\n(Text)\n\n[Chorus - Sung Vocal & Vocal Harmonies]\n(Text)\n\n[Outro - Guitar Loop & Ad-Libs]",
+   "flags": {
+    "bpm": "96",
+    "takt": "4",
+    "tonart": "G major",
+    "dauer": "210",
+    "temp": "1.0",
+    "sprache": "de"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "urban-pop": {
+   "title": "Nina Chuba (Femminello) – Urban Pop",
+   "description": "Selbstbewusster Sommer-Pop mit R&B-Färbung und dröhnenden Bläsern; Strophen halb gerappt, Hook gesungen. Getestet: Abschnitte wurden zunächst ausgelassen; mit einer duplizierten Strophe folgte das Modell dem Plan vollständig. 73 BPM bestätigt.",
+   "tags": "German Urban Pop: A confident, sunny German urban-pop summer song with an R&B touch and a Mediterranean holiday feeling. A laid-back, punchy half-time pop beat with deep bass, snappy percussion and big, booming brass-section stabs and riffs that give the track a bold, festive size. Self-assured, cool female lead vocal with attitude, clear and in tune, switching between rhythmic, half-rapped verses and a catchy sung hook, with layered backing vocals and ad-libs. Polished, modern, radio-ready production, carefree, sassy and summery.",
+   "lyrics": "[Intro - Brass Riff]\n\n[Verse 1 - Lead Vocal, half-rapped]\n(Text)\n\n[Pre-Chorus - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal, catchy hook & Brass]\n(Text)\n\n[Verse 2 - Lead Vocal, half-rapped]\n(Text)\n\n[Pre-Chorus - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal, catchy hook & Brass]\n(Text)\n\n[Bridge - Lead Vocal, soft]\n(Text)\n\n[Chorus - Lead Vocal & Backing Vocals]\n(Text)\n\n[Outro - Brass Riff]",
+   "flags": {
+    "bpm": "73",
+    "takt": "4",
+    "tonart": "Eb minor",
+    "dauer": "180",
+    "temp": "0.85",
+    "sprache": "de"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "synth-pop": {
+   "title": "Synth-Pop der frühen 90er",
+   "description": "Melancholischer Synth-Pop mit Drumcomputer, Synth-Flächen, einem einfachen Gitarrenriff als Hook und tiefer Baritonstimme. Getestet: Begriffe wie „dark“, „cold“ und „haunting“ brachten schiefe Töne; diese Fassung nennt Intonation und konsonante Harmonik ausdrücklich. Bei 0.85 kamen Halbtonläufe, daher 0.6.",
+   "tags": "Synth-Pop: A melancholic early-90s synth-pop anthem with a steady four-on-the-floor drum machine groove, a pulsing analog synth bassline and lush, warm synth pads playing consonant, harmonically clean chord progressions. A clean, slightly chorused electric guitar plays a simple, melodic single-note riff as the main hook. Deep, warm male baritone lead vocal, perfectly in tune with precise intonation, calm and introspective, with smooth harmony backing vocals in the chorus. Polished, professional studio production with a clear mix, reverb on the snare, crisp hi-hats and subtle arpeggiated synth sequences. Emotional, hypnotic and danceable, ending in an extended instrumental outro.",
+   "lyrics": "[Intro - Synth Pads & Drum Machine]\n\n[Verse 1 - Lead Vocal]\n(Text)\n\n[Pre-Chorus - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Harmony Vocals]\n(Text)\n\n[Instrumental - Guitar Riff]\n\n[Verse 2 - Lead Vocal]\n(Text)\n\n[Pre-Chorus - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Harmony Vocals]\n(Text)\n\n[Bridge - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Harmony Vocals]\n(Text)\n\n[Outro - Guitar Riff & Synth Pads fading]",
+   "flags": {
+    "bpm": "113",
+    "takt": "4",
+    "tonart": "C minor",
+    "dauer": "240",
+    "temp": "0.6",
+    "sprache": "en"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  },
+  "irish-folk": {
+   "title": "Irish Folk",
+   "description": "Fröhlicher Pub-Song zum Mitsingen mit Fiddle, Tin Whistle, Bodhrán und Flötensolo. Getestet: Der Refrain ganz am Anfang war der entscheidende Schritt. Tags mit Tanzmelodien oder instrumentalem Reel führten zu reinen Instrumentalstücken. Sprache passend zum Text mit --sprache setzen.",
+   "tags": "Irish Folk Song: A warm-hearted, upbeat Irish pub sing-along song, carried by a warm male tenor lead vocal that sings the lyrics clearly and perfectly in tune with a simple, singable folk melody, joined by a hearty group of voices in the chorus. The voice is accompanied by rhythmic strummed acoustic guitar and a steady bodhrán frame drum, while fiddle and tin whistle answer the vocal lines between phrases, and a wooden Irish flute plays a lyrical solo, with Irish bouzouki and button accordion filling out the harmonies. Consonant major-key harmonies, natural acoustic recording with a lively room ambience, joyful and uplifting.",
+   "lyrics": "[Chorus - Lead Vocal & Group Sing-Along]\n(Text)\n\n[Verse 1 - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Group Sing-Along]\n(Text)\n\n[Verse 2 - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Group Sing-Along]\n(Text)\n\n[Instrumental - Irish Wooden Flute Solo, lyrical melody]\n\n[Bridge - Lead Vocal]\n(Text)\n\n[Chorus - Lead Vocal & Group Sing-Along]\n(Text)\n\n[Outro - Group Sing-Along, Fiddle & Final Strum]",
+   "flags": {
+    "bpm": "120",
+    "takt": "4",
+    "tonart": "D major",
+    "dauer": "210",
+    "temp": "0.85"
+   },
+   "changed": {
+    "at": "2026-11-25",
+    "by": "Stilvorlagen v2"
+   }
+  }
+ }
+}

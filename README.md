@@ -56,6 +56,11 @@ Optionally the pipe shares the GPU with chat models through the
 - **Validation before it hurts.** Values are checked against ComfyUI's option
   lists when saving *and* when rendering, so nothing is accepted in one place
   and rejected in the other.
+- **Audio workflows (ACE-Step).** Workflows with an audio output take their
+  own path: tags as text, lyrics from the first line starting with `[`,
+  music flags (`--bpm`, `--tonart`, `--dauer`, `--temp`, `--format` …), the
+  song as a player in the chat. Style templates (`--stil`) for all users,
+  maintained in the chat. See [Audio workflows](#audio-workflows).
 - **Optional prompt translation** via a local Ollama model, with quoted text
   protected from translation (useful for lettering in the image).
 - **Image series.** `brief --serie 10` lets a local LLM write ten English
@@ -222,6 +227,77 @@ Order in an emergency: first kill (stops what is computing), then unload
 (frees VRAM on the Ollama and/or ComfyUI side). Handover changes are
 persisted by Alpaka; no proxy restart needed.
 
+## Audio workflows
+
+Since v0.17.0 a workflow with an audio output node (`SaveAudio`,
+`SaveAudioMP3`, `SaveAudioOpus`, `SaveAudioAdvanced`, `PreviewAudio`) and no
+image output is an audio workflow. Built and tested with ACE-Step 1.5
+(`TextEncodeAceStepAudio1.5`, `EmptyAceStep1.5LatentAudio`); the pipe finds
+the fields by node type, no `PIPE_` markers needed.
+
+A message:
+
+```
+Irish folk pub song, male tenor, fiddle --bpm 120 --tonart d major
+[Chorus - Lead Vocal & Group Sing-Along]
+Sing along, sing along
+[Verse 1 - Lead Vocal]
+...
+--sprache en --dauer 180
+```
+
+- **Tags:** the text before the first line that starts with `[`.
+- **Lyrics:** from that line to the next flag or the end. `--` and `—`
+  start a flag everywhere, so lyrics must not contain them. Placeholders
+  such as `(Text)` stop the job with a hint.
+- No translation, no image input; the model's system prompt goes in front
+  of the tags.
+
+| Flag | Field |
+|---|---|
+| `--bpm 120` | `bpm` (10–300) |
+| `--tonart D major` | `keyscale`, matched against ComfyUI's list |
+| `--takt 3` | `timesignature` (2, 3, 4, 6) |
+| `--sprache de` | `language` |
+| `--dauer 210` | `duration` of the encoder **and** `seconds` of the latent |
+| `--temp 0.6` | `temperature` |
+| `--lm-cfg 2` / `--top-p 0.9` | `cfg_scale` / `top_p` of the encoder |
+| `--format flac\|mp3\|opus` | `SaveAudioAdvanced` (quality in `format.quality`, removed for flac) |
+| `--qualität 320k` | mp3: V0, 128k, 320k; opus: 64k–320k |
+| `--batch 2` | `batch_size` of the latent, capped by `max_batch_audio` |
+| `--seed`, `--steps`, `--cfg` | as for images; a seed fed by a primitive node is set at the source, so sampler and encoder vary together |
+| `--start` | run with the workflow's values when neither tags nor lyrics are typed |
+
+Saved defaults and `--reset` work as for images. The file goes to Open
+WebUI's file storage and shows as a player plus download link (a ComfyUI
+address would be refused cross-site behind a reverse proxy).
+
+### Style templates
+
+One file for all users and all audio workflows:
+`/app/backend/data/comfy_audio_styles.json`. Each template holds title,
+description, tags, a lyrics skeleton with placeholders, music flags and who
+changed it last.
+
+| Command | Effect |
+|---|---|
+| `--stile` | List all templates |
+| `--stil-zeigen irish` | Tags, values and a copyable lyrics skeleton |
+| `--stil irish` + lyrics | Run with the template; without own tags its tags apply |
+| `--stil irish` without lyrics | Show the template instead of running |
+| `--stil irish --start` | Run with the template and the workflow's lyrics |
+| `--stil-speichern name` | Tags, lyrics and music flags of this message become a template; with `--stil other` a changed copy; `--titel`, `--beschreibung` optional |
+| `--stil-speichern name --überschreiben` | Replace an existing template (admins only) |
+| `--stil-löschen name` / `… --ja` | Delete, with confirmation (admins only) |
+
+A unique start of the name is enough (`--stil iri`). Layers, the last wins:
+workflow file < saved defaults < style < message. A flag without a value
+still means "use the workflow's value".
+
+The file is written atomically (temp file + `os.replace`, with a lock).
+If it is broken (hand edit), the pipe reports it and does not write into
+it until it is fixed.
+
 ## Image series
 
 A local LLM turns a brief into a list of image prompts; the pipe then
@@ -366,6 +442,7 @@ becomes the brief "Eine Katze läuft über eine Straße" with
 | `comfy_url` | `http://host.docker.internal:8189` | ComfyUI base URL |
 | `timeout_seconds` | `900` | Compute cap from submission; on expiry the job is withdrawn from ComfyUI. `0` = no cap. Waiting for the GPU slot does not count; fixed transport timeouts (connect 10 s, read 120 s) detect dead connections |
 | `max_batch` | `8` | Upper limit for `--batch` |
+| `max_batch_audio` | `4` | Upper limit for `--batch` in audio workflows |
 | `max_images` | `8` | Maximum number of attached images per request for image workflows (one job per image); more are refused as a whole. Image series take exactly one image |
 | `retry_on_error` | on | Retry once on a ComfyUI execution error |
 | `store_images_as_files` | on | Store images in Open WebUI's file storage instead of inline Base64 |
@@ -403,8 +480,10 @@ saved defaults, then the attached image (if `auto_ar` is on), then the
 ## Storage locations
 
 - Workflows: `/app/backend/data/comfy_workflows/*.json`
-- Saved defaults: `/app/backend/data/comfy_pipe_defaults.json`
-- Images: Open WebUI file storage (plus ComfyUI's own output folder)
+- Saved defaults: `/app/backend/data/comfy_pipe_defaults.json` (written
+  atomically; a broken file is kept as `….defekt-<time>`)
+- Style templates for audio workflows: `/app/backend/data/comfy_audio_styles.json`
+- Images and songs: Open WebUI file storage (plus ComfyUI's own output folder)
 - Prompt lists of image series: only in the chat itself (the assistant
   message with the `**Prompt-Serie**` header)
 - Uploaded input images: ComfyUI's input folder, named
