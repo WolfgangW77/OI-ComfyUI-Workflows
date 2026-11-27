@@ -1,7 +1,7 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.16.1
+version: 0.16.2
 license: MIT
 description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
@@ -475,6 +475,28 @@ v0.16.1
 - The texts are a copy of _queue_text/_phase_text of the Ollama-Status
   filter v0.13.2 (ALPAKA_* constants, _alpaka_queue_text,
   _alpaka_phase_text). If the filter's wording changes, update them here.
+
+v0.16.2
+- Small fixes ahead of the audio work, from a code review:
+- Chat title: __metadata__["model"] is a dict in current Open WebUI
+  (main.py passes the model entry); a plain model id (string) no longer
+  raises AttributeError and fails the whole job - the title then uses
+  the workflow name.
+- _render_job: a malformed answer from /prompt or /history (broken JSON
+  -> ValueError, missing prompt_id -> KeyError) is caught as well. An
+  accepted job is withdrawn, as on connection errors (goal of v0.13.3);
+  the chat shows "ComfyUI hat unerwartet geantwortet". Answers not
+  marked as JSON already arrived as aiohttp.ClientError.
+- --ar on workflows without ResolutionSelector (plain width/height
+  nodes) is now validated in _normalize: an unreadable value is dropped
+  with a note instead of silently falling back to the file's format.
+  "16:9 (Panorama)" counts as 16:9.
+- --seed must be a whole number (negative = random); "12a" or "1.5" is
+  dropped with a note - when used and when saving defaults
+  (_check_series_values, the shared validation stage).
+- The attached images are read once per request (images_attached)
+  instead of up to three times; each call decoded them again and minted
+  new unique file names.
 """
 
 import asyncio
@@ -1819,6 +1841,21 @@ class Pipe:
                             + ", ".join(o.split(" ")[0] for o in options)
                         )
                         out.pop("ar")
+        elif "ar" in out and h.get("dimension_nodes"):
+            # v0.16.2: workflows with literal width/height take a plain
+            # ratio. An unreadable value used to fall back to the file's
+            # format without a word. "16:9 (Panorama)" counts as 16:9.
+            wanted = str(out["ar"]).strip()
+            if wanted:
+                first = wanted.split(" ")[0]
+                if self._aspect(first):
+                    out["ar"] = first
+                else:
+                    notes.append(
+                        f"--ar: Format {wanted} nicht lesbar (erwartet z. B. 16:9 "
+                        "oder 3x2) — Format aus dem Workflow bleibt"
+                    )
+                    out.pop("ar")
 
         # --- Series values (v0.14.1): same check when saving and using ---
         out, more = self._check_series_values(out)
@@ -1827,12 +1864,24 @@ class Pipe:
 
     @staticmethod
     def _check_series_values(values: dict):
-        """--words must be a number from 0, --bildart edit or control.
-        Invalid values are dropped with a note. Part of the shared
+        """--words must be a number from 0, --bildart edit or control, --seed
+        a whole number (v0.16.2). Invalid values are dropped with a note. Part of the shared
         validation stage (saving defaults AND using them, see v0.6.0); also
         called directly by the series list phase. (v0.14.1)"""
         out = dict(values)
         notes: list[str] = []
+        # v0.16.2: --seed must be a whole number (negative = random); a typo
+        # like "12a" used to be dropped without a word
+        if "seed" in out and str(out["seed"]).strip():
+            text = str(out["seed"]).strip()
+            if re.fullmatch(r"-?\d+", text):
+                out["seed"] = text
+            else:
+                out.pop("seed")
+                notes.append(
+                    f"--seed {text}: keine ganze Zahl — nicht übernommen, "
+                    "es gilt der Seed aus den Einstellungen"
+                )
         if "words" in out and str(out["words"]).strip():
             text = str(out["words"]).strip()
             try:
@@ -3056,7 +3105,11 @@ in der Info-Zeile vermerkt.
                 voice_hints,
             )
 
-        has_image_input = bool(h.get("image")) and bool(self._extract_images(body))
+        # v0.16.2: read the attached images ONCE per request - each call
+        # decodes them again and mints new unique file names
+        images_attached = self._extract_images(body)
+        images_all = images_attached if h.get("image") else []
+        has_image_input = bool(images_all)
         if "help" in flags or (not raw.strip() and not has_image_input):
             help_defaults = self._load_defaults((__user__ or {}).get("id"), pipe_id)
             is_admin = str((__user__ or {}).get("role", "")).lower() == "admin"
@@ -3072,7 +3125,6 @@ in der Info-Zeile vermerkt.
 
         # v0.16.0: several input images - more than max_images are refused
         # as a whole, before anything is saved, uploaded or rendered
-        images_all = self._extract_images(body) if h.get("image") else []
         if len(images_all) > self._max_images():
             return self._too_many_images_text(len(images_all))
         multi = len(images_all) > 1
@@ -3174,7 +3226,14 @@ in der Info-Zeile vermerkt.
         # their own prompt keep their usual title.
         if not prompt:
             meta = __metadata__ or {}
-            model_label = (meta.get("model") or {}).get("name") or name or pipe_id
+            # v0.16.2: OWUI passes the model entry as a dict today; tolerate
+            # a plain model id (string) as well instead of failing the job.
+            model_meta = meta.get("model")
+            model_label = (
+                (model_meta.get("name") if isinstance(model_meta, dict) else None)
+                or name
+                or pipe_id
+            )
             title = time.strftime("%Y%m%d %H:%M") + f" {model_label}"
             outcome, detail = await self._set_chat_title(meta.get("chat_id"), title)
             if outcome == "gesetzt":
@@ -3304,7 +3363,7 @@ in der Info-Zeile vermerkt.
 
                 # --- Image upload, format from image, validation, LoRAs,
                 # file markers (v0.14.0: shared with the series path) ---
-                images_in = self._extract_images(body)
+                images_in = images_attached
                 flags, ar_from_image, prep_err = await self._prepare_in_session(
                     session,
                     base,
@@ -4042,6 +4101,22 @@ in der Info-Zeile vermerkt.
                 "kind": "conn",
                 "short": f"Verbindung zu ComfyUI fehlgeschlagen ({e})",
                 "text": f"Verbindung zu ComfyUI fehlgeschlagen: {e}"
+                + (await self._withdraw_open_job(base, open_job)),
+                "notes": notes,
+            }
+        except (ValueError, KeyError, TypeError) as e:
+            # v0.16.2: a malformed answer from /prompt or /history (broken
+            # JSON is a ValueError, a missing prompt_id a KeyError). Answers
+            # not marked as JSON already arrive as aiohttp.ClientError above.
+            # Withdraw an accepted job here too, so nothing keeps rendering
+            # in the background (goal of v0.13.3).
+            return {
+                "kind": "error",
+                "short": f"unerwartete Antwort von ComfyUI ({type(e).__name__})",
+                "text": (
+                    "ComfyUI hat unerwartet geantwortet "
+                    f"({type(e).__name__}: {_clip_middle(str(e), 300)})."
+                )
                 + (await self._withdraw_open_job(base, open_job)),
                 "notes": notes,
             }

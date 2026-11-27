@@ -33,6 +33,9 @@ Optionally the pipe shares the GPU with chat models through the
   `--cfg`, `--guidance`, `--no` (negative prompt), `--translate`, `--triggers`,
   `--arauto`. Flags start with `--` or the em dash `—` (Open WebUI turns
   `--` into it); since v0.15.0 the en dash `–` no longer starts a flag.
+  Values that cannot be used are dropped with a note in the info line –
+  since v0.16.2 also a non-numeric `--seed` and an unreadable `--ar` on
+  workflows with plain width/height nodes.
 - **Workflow-specific flags via markers.** Rename any node in ComfyUI to
   `PIPE_something` (or `PIPE_something:field`) and it becomes `--something`.
   Markers on model files (`PIPE_VAE`, `PIPE_MODEL`, `PIPE_CLIP`) accept a
