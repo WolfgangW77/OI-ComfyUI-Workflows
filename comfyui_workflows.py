@@ -1,7 +1,7 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.18.0
+version: 0.18.1
 license: MIT
 description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
@@ -645,6 +645,15 @@ v0.18.0
   height).
 - User valves compare_slider (default on) and slider_size. Without
   Pillow there is no slider and the info line says so.
+
+v0.18.1
+- Sliders in columns: Open WebUI stacks every embed at full width, so
+  all sliders of an answer now live in ONE embed page with a CSS grid
+  (left to right, then the next row). New user valve slider_columns
+  (default 2, 1-4); never more columns than sliders, so a single slider
+  keeps the full width; below 560 px width the page falls back to one
+  column. Every slider keeps its own line, direction and full screen
+  button; the height cap (60 % of the screen) applies per slider.
 """
 
 import asyncio
@@ -734,20 +743,22 @@ ALPAKA_MSG_DISPATCHED = "Anfrage zugestellt, warte auf das erste Token ..."
 SERIES_FORMAT_BAN = (
     "Do not mention aspect ratio, image size or image format in the prompt text."
 )
-# v0.18.0: before/after slider page sent as an embed (placeholders
-# __LABEL__, __W__, __H__, __ORIG__, __RES__)
+# v0.18.0: before/after slider page sent as an embed. v0.18.1: one page
+# holds all sliders of the answer in a grid (__COLS__, __ITEMS__); one
+# SLIDER_ITEM per slider (__LABEL__, __W__, __H__, __ORIG__, __RES__)
 SLIDER_HTML = r"""<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root{--fg:#1f2328;--muted:#59636e;--btn:#f0f2f4;--btnb:#d0d7de;--line:#fff}
-@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--muted:#9198a1;--btn:#262c36;--btnb:#3d444d}}
+:root{--fg:#1f2328;--btn:#f0f2f4;--btnb:#d0d7de;--line:#fff}
+@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--btn:#262c36;--btnb:#3d444d}}
 html,body{margin:0;padding:0;background:transparent;color:var(--fg);font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
-.wrap{padding:2px 0 6px}
+.grid{display:grid;grid-template-columns:repeat(__COLS__,minmax(0,1fr));gap:14px 12px;padding:2px 0 6px;align-items:start}
+@media (max-width:560px){.grid{grid-template-columns:minmax(0,1fr)}}
 .bar{display:flex;align-items:center;gap:6px;margin:0 0 6px;flex-wrap:wrap}
 .bar b{font-weight:600}
 .bar .sp{flex:1}
 button{font:inherit;color:var(--fg);background:var(--btn);border:1px solid var(--btnb);border-radius:6px;padding:2px 8px;cursor:pointer}
-.box{position:relative;width:100%;aspect-ratio:__W__/__H__;margin:0 auto;overflow:hidden;border-radius:10px;touch-action:none;user-select:none;-webkit-user-select:none;cursor:ew-resize;background:#0000}
+.box{position:relative;width:100%;margin:0 auto;overflow:hidden;border-radius:10px;touch-action:none;user-select:none;-webkit-user-select:none;cursor:ew-resize}
 .box.h{cursor:ns-resize}
 .box img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
 .line{position:absolute;background:var(--line);box-shadow:0 0 0 1px #0006,0 0 6px #0008;pointer-events:none}
@@ -757,51 +768,50 @@ button{font:inherit;color:var(--fg);background:var(--btn);border:1px solid var(-
 .tag{position:absolute;padding:1px 6px;border-radius:4px;background:#000a;color:#fff;font-size:11px;pointer-events:none}
 .v .t1{left:6px;top:6px}.v .t2{right:6px;top:6px}
 .h .t1{left:6px;top:6px}.h .t2{left:6px;bottom:6px}
-.box:fullscreen{max-width:none!important;width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
-.box:-webkit-full-screen{max-width:none!important;width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
+.box:fullscreen{max-width:none!important;width:100vw;height:100vh;aspect-ratio:auto!important;border-radius:0;background:#000}
+.box:-webkit-full-screen{max-width:none!important;width:100vw;height:100vh;aspect-ratio:auto!important;border-radius:0;background:#000}
 </style></head><body>
-<div class="wrap">
-<div class="bar"><b>__LABEL__</b><span class="sp"></span>
-<button id="dir" type="button" title="Trennlinie senkrecht/waagrecht">Linie waagrecht</button>
-<button id="fs" type="button" title="Vollbild (Esc beendet)">Vollbild</button></div>
-<div class="box v" id="box" tabindex="0" aria-label="Vorher/Nachher-Vergleich, mit Maus, Finger oder Pfeiltasten verschieben">
-<img src="__ORIG__" alt="Original">
-<img src="__RES__" alt="Ergebnis" id="res">
-<div class="line" id="line"></div><div class="knob" id="knob">⇔</div>
-<span class="tag t1">Original</span><span class="tag t2">Ergebnis</span>
-</div></div>
+<div class="grid">__ITEMS__</div>
 <script>
 (function(){
-var box=document.getElementById('box'),res=document.getElementById('res'),line=document.getElementById('line'),knob=document.getElementById('knob'),dirB=document.getElementById('dir'),fsB=document.getElementById('fs');
-var pos=50,vert=true,drag=false;
 /* height cap from the screen, not from vh: inside the iframe vh is the iframe's own height */
-var cap=Math.max(240,Math.round((screen.availHeight||800)*0.6));box.style.maxWidth=Math.round(cap*__W__/__H__)+'px';
-function draw(){
-  if(vert){res.style.clipPath='inset(0 0 0 '+pos+'%)';line.style.left=pos+'%';line.style.top='';knob.style.left=pos+'%';knob.style.top='50%';knob.textContent='⇔';}
-  else{res.style.clipPath='inset('+pos+'% 0 0 0)';line.style.top=pos+'%';line.style.left='';knob.style.top=pos+'%';knob.style.left='50%';knob.textContent='⇕';}
+var cap=Math.max(240,Math.round((screen.availHeight||800)*0.6));
+function setup(el){
+  var box=el.querySelector('.box'),res=el.querySelector('.res'),line=el.querySelector('.line'),knob=el.querySelector('.knob'),dirB=el.querySelector('.dir'),fsB=el.querySelector('.fs');
+  var w=+box.getAttribute('data-w')||4,hh=+box.getAttribute('data-h')||3;
+  box.style.aspectRatio=w+'/'+hh;box.style.maxWidth=Math.round(cap*w/hh)+'px';
+  var pos=50,vert=true,drag=false;
+  function draw(){
+    if(vert){res.style.clipPath='inset(0 0 0 '+pos+'%)';line.style.left=pos+'%';line.style.top='';knob.style.left=pos+'%';knob.style.top='50%';knob.textContent='⇔';}
+    else{res.style.clipPath='inset('+pos+'% 0 0 0)';line.style.top=pos+'%';line.style.left='';knob.style.top=pos+'%';knob.style.left='50%';knob.textContent='⇕';}
+  }
+  function at(e){var r=box.getBoundingClientRect();var p=vert?(e.clientX-r.left)/r.width:(e.clientY-r.top)/r.height;pos=Math.max(0,Math.min(100,p*100));draw();}
+  box.addEventListener('pointerdown',function(e){drag=true;try{box.setPointerCapture(e.pointerId);}catch(_){}at(e);});
+  box.addEventListener('pointermove',function(e){if(drag)at(e);});
+  box.addEventListener('pointerup',function(){drag=false;});
+  box.addEventListener('pointercancel',function(){drag=false;});
+  box.addEventListener('keydown',function(e){var k=e.key,d=e.shiftKey?10:2;
+    if(k==='ArrowLeft'||k==='ArrowUp'){pos=Math.max(0,pos-d);draw();e.preventDefault();}
+    else if(k==='ArrowRight'||k==='ArrowDown'){pos=Math.min(100,pos+d);draw();e.preventDefault();}});
+  dirB.addEventListener('click',function(){vert=!vert;box.classList.toggle('v',vert);box.classList.toggle('h',!vert);dirB.textContent=vert?'Linie waagrecht':'Linie senkrecht';draw();});
+  fsB.addEventListener('click',function(){
+    var fe=document.fullscreenElement||document.webkitFullscreenElement;
+    if(fe){(document.exitFullscreen||document.webkitExitFullscreen).call(document);return;}
+    var rq=box.requestFullscreen||box.webkitRequestFullscreen;
+    if(rq){try{var p=rq.call(box);if(p&&p.catch)p.catch(function(){fsB.textContent='Vollbild nicht erlaubt';});}catch(_){fsB.textContent='Vollbild nicht erlaubt';}}
+  });
+  draw();
 }
-function at(e){var r=box.getBoundingClientRect();var p=vert?(e.clientX-r.left)/r.width:(e.clientY-r.top)/r.height;pos=Math.max(0,Math.min(100,p*100));draw();}
-box.addEventListener('pointerdown',function(e){drag=true;try{box.setPointerCapture(e.pointerId);}catch(_){}at(e);});
-box.addEventListener('pointermove',function(e){if(drag)at(e);});
-box.addEventListener('pointerup',function(){drag=false;});
-box.addEventListener('pointercancel',function(){drag=false;});
-box.addEventListener('keydown',function(e){var k=e.key,d=e.shiftKey?10:2;
-  if(k==='ArrowLeft'||k==='ArrowUp'){pos=Math.max(0,pos-d);draw();e.preventDefault();}
-  else if(k==='ArrowRight'||k==='ArrowDown'){pos=Math.min(100,pos+d);draw();e.preventDefault();}});
-dirB.addEventListener('click',function(){vert=!vert;box.classList.toggle('v',vert);box.classList.toggle('h',!vert);dirB.textContent=vert?'Linie waagrecht':'Linie senkrecht';draw();});
-fsB.addEventListener('click',function(){
-  var fe=document.fullscreenElement||document.webkitFullscreenElement;
-  if(fe){(document.exitFullscreen||document.webkitExitFullscreen).call(document);return;}
-  var rq=box.requestFullscreen||box.webkitRequestFullscreen;
-  if(rq){try{var p=rq.call(box);if(p&&p.catch)p.catch(function(){fsB.textContent='Vollbild nicht erlaubt';});}catch(_){fsB.textContent='Vollbild nicht erlaubt';}}
-});
+var els=document.querySelectorAll('.cmp');for(var i=0;i<els.length;i++)setup(els[i]);
 function h(){try{parent.postMessage({type:'iframe:height',height:Math.ceil(document.documentElement.scrollHeight)},'*');}catch(_){}}
 window.addEventListener('load',h);window.addEventListener('resize',h);
 document.addEventListener('fullscreenchange',h);
-draw();h();
+h();
 })();
 </script></body></html>
 """
+
+SLIDER_ITEM = r"""<div class="cmp"><div class="bar"><b>__LABEL__</b><span class="sp"></span><button class="dir" type="button" title="Trennlinie senkrecht/waagrecht">Linie waagrecht</button><button class="fs" type="button" title="Vollbild (Esc beendet)">Vollbild</button></div><div class="box v" tabindex="0" data-w="__W__" data-h="__H__" aria-label="Vorher/Nachher-Vergleich, mit Maus, Finger oder Pfeiltasten verschieben"><img src="__ORIG__" alt="Original"><img class="res" src="__RES__" alt="Ergebnis"><div class="line"></div><div class="knob">⇔</div><span class="tag t1">Original</span><span class="tag t2">Ergebnis</span></div></div>"""
 
 SERIES_IMAGE_MAX = 1536  # longest side of the image sent to the prompt LLM
 BILDART_VALUES = ("edit", "control")  # --bildart; first entry is the default
@@ -1627,6 +1637,10 @@ class Pipe:
             default=1024,
             description="Slider: längste Seite der Vorschaubilder in Pixeln (256–2048).",
         )
+        slider_columns: int = Field(
+            default=2,
+            description="Slider: Anzahl Spalten (1–4), nie mehr als Slider vorhanden sind.",
+        )
         compare_side_by_side: bool = Field(
             default=True,
             description=(
@@ -2307,6 +2321,15 @@ class Pipe:
             size = 1024
         return max(256, min(2048, size))
 
+    @staticmethod
+    def _slider_columns(user_valves) -> int:
+        """v0.18.1: columns of the slider grid, 1-4."""
+        try:
+            cols = int(getattr(user_valves, "slider_columns", 2) or 2)
+        except (TypeError, ValueError):
+            cols = 2
+        return max(1, min(4, cols))
+
     async def _slider_add(
         self,
         state: dict,
@@ -2316,8 +2339,9 @@ class Pipe:
         original_raw: Optional[bytes],
         results_raw: list,
     ):
-        """v0.18.0: build one slider per result image and send the whole
-        embed list again (replace=true). state keeps the list, the
+        """v0.18.0: build one slider per result image and send the embed
+        again (replace=true). v0.18.1: all sliders in one page with a
+        grid of state["cols"] columns. state keeps the sliders, the
         preview of the current original and notes across calls."""
         if not size or not original_raw or not results_raw or emitter is None:
             return
@@ -2338,21 +2362,25 @@ class Pipe:
                 state["note"] = "Slider: Ergebnisbild nicht lesbar oder Pillow fehlt"
                 continue
             text = label + (f" · Ergebnis {k}/{n}" if n > 1 else "")
-            page = (
-                SLIDER_HTML.replace("__LABEL__", html_escape(text))
+            state.setdefault("items", []).append(
+                SLIDER_ITEM.replace("__LABEL__", html_escape(text))
                 .replace("__W__", str(res[1]))
                 .replace("__H__", str(res[2]))
                 .replace("__ORIG__", orig[0])
                 .replace("__RES__", res[0])
             )
-            state.setdefault("embeds", []).append(page)
             added = True
         if added:
+            items = state["items"]
+            cols = max(1, min(int(state.get("cols") or 2), len(items)))
+            page = SLIDER_HTML.replace("__COLS__", str(cols)).replace(
+                "__ITEMS__", "".join(items)
+            )
             try:
                 await emitter(
                     {
                         "type": "embeds",
-                        "data": {"embeds": list(state["embeds"]), "replace": True},
+                        "data": {"embeds": [page], "replace": True},
                     }
                 )
             except Exception as e:
@@ -5900,7 +5928,7 @@ in der Info-Zeile vermerkt.
         end_reason = None
         cancelled = False
         abort_note = None
-        slider: dict = {}
+        slider: dict = {"cols": self._slider_columns(user_valves)}
         slider_size = self._slider_settings(user_valves)
         try:
             if self.valves.use_alpaka_proxy:
@@ -7282,7 +7310,7 @@ in der Info-Zeile vermerkt.
         end_reason = None
         cancelled = False
         abort_note = None
-        slider: dict = {}
+        slider: dict = {"cols": self._slider_columns(user_valves)}
         slider_size = self._slider_settings(user_valves)
         try:
             if r["head"]:
