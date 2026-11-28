@@ -1,7 +1,7 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.17.3
+version: 0.18.0
 license: MIT
 description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
@@ -618,6 +618,33 @@ v0.17.3
 - New user valve compare_side_by_side (default on); off = stacked as
   in v0.17.1. A result block that is not a single line falls back to
   stacked.
+
+v0.18.0
+- Before/after slider: for every result image with an original (several
+  input images, series with an input image) the pipe sends an embed - a
+  small HTML page that Open WebUI shows in a sandboxed iframe with
+  scripts allowed (event "embeds", FullHeightIframe; Open WebUI v0.12.5
+  source). Drag the line (mouse, finger, arrow keys), switch it between
+  vertical and horizontal, full screen button.
+- The two images are embedded as JPEG previews (longest side
+  slider_size, default 1024, EXIF orientation applied, Pillow): inside
+  the sandbox the iframe has no origin of its own, so loading the files
+  by address would most likely fail without the login cookie
+  (assumption, not tested). No new files; the previews live in the
+  chat entry (roughly 100-300 KB per slider).
+- A full view in a new tab was dropped: popups from the embed inherit
+  the sandbox (no allow-popups-to-escape-sandbox), with the same cookie
+  problem. The full resolution stays one click away in the table.
+- Embeds show collected below the message text (Open WebUI's layout),
+  each with its label ("Bild 2/5", "Nr. 3", plus "Ergebnis k/n" with
+  --batch). The list is sent complete with replace=true every time: the
+  backend appends without it while the frontend replaces.
+- Height: the page reports its height via postMessage
+  (iframe:height); its size is capped at 60 % of the screen height
+  (screen.availHeight - vh inside the iframe would be the iframe's own
+  height).
+- User valves compare_slider (default on) and slider_size. Without
+  Pillow there is no slider and the info line says so.
 """
 
 import asyncio
@@ -633,6 +660,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from html import escape as html_escape
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -706,6 +734,75 @@ ALPAKA_MSG_DISPATCHED = "Anfrage zugestellt, warte auf das erste Token ..."
 SERIES_FORMAT_BAN = (
     "Do not mention aspect ratio, image size or image format in the prompt text."
 )
+# v0.18.0: before/after slider page sent as an embed (placeholders
+# __LABEL__, __W__, __H__, __ORIG__, __RES__)
+SLIDER_HTML = r"""<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--btn:#f0f2f4;--btnb:#d0d7de;--line:#fff}
+@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--muted:#9198a1;--btn:#262c36;--btnb:#3d444d}}
+html,body{margin:0;padding:0;background:transparent;color:var(--fg);font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{padding:2px 0 6px}
+.bar{display:flex;align-items:center;gap:6px;margin:0 0 6px;flex-wrap:wrap}
+.bar b{font-weight:600}
+.bar .sp{flex:1}
+button{font:inherit;color:var(--fg);background:var(--btn);border:1px solid var(--btnb);border-radius:6px;padding:2px 8px;cursor:pointer}
+.box{position:relative;width:100%;aspect-ratio:__W__/__H__;margin:0 auto;overflow:hidden;border-radius:10px;touch-action:none;user-select:none;-webkit-user-select:none;cursor:ew-resize;background:#0000}
+.box.h{cursor:ns-resize}
+.box img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
+.line{position:absolute;background:var(--line);box-shadow:0 0 0 1px #0006,0 0 6px #0008;pointer-events:none}
+.v .line{top:0;bottom:0;width:2px;margin-left:-1px}
+.h .line{left:0;right:0;height:2px;margin-top:-1px}
+.knob{position:absolute;width:26px;height:26px;border-radius:50%;background:var(--line);box-shadow:0 0 0 1px #0006,0 1px 6px #0009;transform:translate(-50%,-50%);pointer-events:none;display:flex;align-items:center;justify-content:center;color:#333;font-size:13px}
+.tag{position:absolute;padding:1px 6px;border-radius:4px;background:#000a;color:#fff;font-size:11px;pointer-events:none}
+.v .t1{left:6px;top:6px}.v .t2{right:6px;top:6px}
+.h .t1{left:6px;top:6px}.h .t2{left:6px;bottom:6px}
+.box:fullscreen{max-width:none!important;width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
+.box:-webkit-full-screen{max-width:none!important;width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
+</style></head><body>
+<div class="wrap">
+<div class="bar"><b>__LABEL__</b><span class="sp"></span>
+<button id="dir" type="button" title="Trennlinie senkrecht/waagrecht">Linie waagrecht</button>
+<button id="fs" type="button" title="Vollbild (Esc beendet)">Vollbild</button></div>
+<div class="box v" id="box" tabindex="0" aria-label="Vorher/Nachher-Vergleich, mit Maus, Finger oder Pfeiltasten verschieben">
+<img src="__ORIG__" alt="Original">
+<img src="__RES__" alt="Ergebnis" id="res">
+<div class="line" id="line"></div><div class="knob" id="knob">⇔</div>
+<span class="tag t1">Original</span><span class="tag t2">Ergebnis</span>
+</div></div>
+<script>
+(function(){
+var box=document.getElementById('box'),res=document.getElementById('res'),line=document.getElementById('line'),knob=document.getElementById('knob'),dirB=document.getElementById('dir'),fsB=document.getElementById('fs');
+var pos=50,vert=true,drag=false;
+/* height cap from the screen, not from vh: inside the iframe vh is the iframe's own height */
+var cap=Math.max(240,Math.round((screen.availHeight||800)*0.6));box.style.maxWidth=Math.round(cap*__W__/__H__)+'px';
+function draw(){
+  if(vert){res.style.clipPath='inset(0 0 0 '+pos+'%)';line.style.left=pos+'%';line.style.top='';knob.style.left=pos+'%';knob.style.top='50%';knob.textContent='⇔';}
+  else{res.style.clipPath='inset('+pos+'% 0 0 0)';line.style.top=pos+'%';line.style.left='';knob.style.top=pos+'%';knob.style.left='50%';knob.textContent='⇕';}
+}
+function at(e){var r=box.getBoundingClientRect();var p=vert?(e.clientX-r.left)/r.width:(e.clientY-r.top)/r.height;pos=Math.max(0,Math.min(100,p*100));draw();}
+box.addEventListener('pointerdown',function(e){drag=true;try{box.setPointerCapture(e.pointerId);}catch(_){}at(e);});
+box.addEventListener('pointermove',function(e){if(drag)at(e);});
+box.addEventListener('pointerup',function(){drag=false;});
+box.addEventListener('pointercancel',function(){drag=false;});
+box.addEventListener('keydown',function(e){var k=e.key,d=e.shiftKey?10:2;
+  if(k==='ArrowLeft'||k==='ArrowUp'){pos=Math.max(0,pos-d);draw();e.preventDefault();}
+  else if(k==='ArrowRight'||k==='ArrowDown'){pos=Math.min(100,pos+d);draw();e.preventDefault();}});
+dirB.addEventListener('click',function(){vert=!vert;box.classList.toggle('v',vert);box.classList.toggle('h',!vert);dirB.textContent=vert?'Linie waagrecht':'Linie senkrecht';draw();});
+fsB.addEventListener('click',function(){
+  var fe=document.fullscreenElement||document.webkitFullscreenElement;
+  if(fe){(document.exitFullscreen||document.webkitExitFullscreen).call(document);return;}
+  var rq=box.requestFullscreen||box.webkitRequestFullscreen;
+  if(rq){try{var p=rq.call(box);if(p&&p.catch)p.catch(function(){fsB.textContent='Vollbild nicht erlaubt';});}catch(_){fsB.textContent='Vollbild nicht erlaubt';}}
+});
+function h(){try{parent.postMessage({type:'iframe:height',height:Math.ceil(document.documentElement.scrollHeight)},'*');}catch(_){}}
+window.addEventListener('load',h);window.addEventListener('resize',h);
+document.addEventListener('fullscreenchange',h);
+draw();h();
+})();
+</script></body></html>
+"""
+
 SERIES_IMAGE_MAX = 1536  # longest side of the image sent to the prompt LLM
 BILDART_VALUES = ("edit", "control")  # --bildart; first entry is the default
 DEFAULT_SERIES_SYSTEM_EDIT = (
@@ -1518,6 +1615,18 @@ class Pipe:
                 "hochgeladene Datei, keine neue Kopie)."
             ),
         )
+        compare_slider: bool = Field(
+            default=True,
+            description=(
+                "Mehrere Eingabebilder und Serien mit Eingabebild: unter der "
+                "Antwort je Ergebnis einen Vorher/Nachher-Slider zeigen "
+                "(verkleinerte Vorschau, im Chat gespeichert)."
+            ),
+        )
+        slider_size: int = Field(
+            default=1024,
+            description="Slider: längste Seite der Vorschaubilder in Pixeln (256–2048).",
+        )
         compare_side_by_side: bool = Field(
             default=True,
             description=(
@@ -2152,6 +2261,102 @@ class Pipe:
                 "Original nicht angezeigt (keine Datei-ID, Ablegen nicht möglich)"
             )
         return out
+
+    @staticmethod
+    def _slider_image(raw: bytes, size: int):
+        """v0.18.0: (data URL, width, height) of a JPEG preview whose
+        longest side is at most size, EXIF orientation applied. None
+        without Pillow or for an unreadable image."""
+        try:
+            import io as _io
+
+            from PIL import Image as _Image
+            from PIL import ImageOps as _ImageOps
+        except Exception:
+            return None
+        try:
+            with _Image.open(_io.BytesIO(raw)) as src:
+                im = _ImageOps.exif_transpose(src)
+                if im.mode in ("RGBA", "LA") or (
+                    im.mode == "P" and "transparency" in im.info
+                ):
+                    rgba = im.convert("RGBA")
+                    im = _Image.new("RGB", rgba.size, (255, 255, 255))
+                    im.paste(rgba, mask=rgba.split()[-1])
+                else:
+                    im = im.convert("RGB")
+                im.thumbnail((size, size))
+                buf = _io.BytesIO()
+                im.save(buf, "JPEG", quality=82, optimize=True)
+                w, hh = im.size
+            return (
+                "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(),
+                w,
+                hh,
+            )
+        except Exception:
+            return None
+
+    def _slider_settings(self, user_valves) -> int:
+        """v0.18.0: preview size for the slider, 0 = no slider."""
+        if not getattr(user_valves, "compare_slider", True):
+            return 0
+        try:
+            size = int(getattr(user_valves, "slider_size", 1024) or 1024)
+        except (TypeError, ValueError):
+            size = 1024
+        return max(256, min(2048, size))
+
+    async def _slider_add(
+        self,
+        state: dict,
+        emitter,
+        size: int,
+        label: str,
+        original_raw: Optional[bytes],
+        results_raw: list,
+    ):
+        """v0.18.0: build one slider per result image and send the whole
+        embed list again (replace=true). state keeps the list, the
+        preview of the current original and notes across calls."""
+        if not size or not original_raw or not results_raw or emitter is None:
+            return
+        if state.get("orig_src") is not original_raw:
+            state["orig_src"] = original_raw
+            state["orig"] = await asyncio.to_thread(
+                self._slider_image, original_raw, size
+            )
+        orig = state["orig"]
+        if orig is None:
+            state["note"] = "Slider: Original nicht lesbar oder Pillow fehlt"
+            return
+        n = len(results_raw)
+        added = False
+        for k, data in enumerate(results_raw, start=1):
+            res = await asyncio.to_thread(self._slider_image, data, size)
+            if res is None:
+                state["note"] = "Slider: Ergebnisbild nicht lesbar oder Pillow fehlt"
+                continue
+            text = label + (f" · Ergebnis {k}/{n}" if n > 1 else "")
+            page = (
+                SLIDER_HTML.replace("__LABEL__", html_escape(text))
+                .replace("__W__", str(res[1]))
+                .replace("__H__", str(res[2]))
+                .replace("__ORIG__", orig[0])
+                .replace("__RES__", res[0])
+            )
+            state.setdefault("embeds", []).append(page)
+            added = True
+        if added:
+            try:
+                await emitter(
+                    {
+                        "type": "embeds",
+                        "data": {"embeds": list(state["embeds"]), "replace": True},
+                    }
+                )
+            except Exception as e:
+                state["note"] = f"Slider nicht gesendet ({type(e).__name__})"
 
     @staticmethod
     def _compare_block(original: str, blocks: list, side_by_side: bool) -> str:
@@ -5498,6 +5703,7 @@ in der Info-Zeile vermerkt.
 
             await self._emit(emitter, fetch_status)
             blocks = []
+            images_raw: list = []  # v0.18.0: image bytes for the slider
             store_error = None
             for img in images:
                 params = {
@@ -5518,6 +5724,7 @@ in der Info-Zeile vermerkt.
                     blocks.append(self._audio_block(img["filename"], data, url))
                     continue
 
+                images_raw.append(data)
                 url = None
                 if self.valves.store_images_as_files:
                     url, err = await self._store_image(data, img["filename"], user_id)
@@ -5532,7 +5739,13 @@ in der Info-Zeile vermerkt.
 
             if store_error:
                 notes.append(f"Dateiablage übersprungen ({store_error})")
-            return {"kind": "ok", "blocks": blocks, "refined": refined, "notes": notes}
+            return {
+                "kind": "ok",
+                "blocks": blocks,
+                "refined": refined,
+                "notes": notes,
+                "images_raw": images_raw,
+            }
 
         except asyncio.TimeoutError:
             return {
@@ -5619,6 +5832,7 @@ in der Info-Zeile vermerkt.
                 "ratio": fixed_ar,
                 "ar_label": "",
                 "notes": [],
+                "raw": raw_img,
             }
             ref, up_err = await self._upload_image(session, base, raw_img, fname)
             if up_err:
@@ -5686,6 +5900,8 @@ in der Info-Zeile vermerkt.
         end_reason = None
         cancelled = False
         abort_note = None
+        slider: dict = {}
+        slider_size = self._slider_settings(user_valves)
         try:
             if self.valves.use_alpaka_proxy:
                 slot_id, slot_err = await self._acquire_slot(
@@ -5760,6 +5976,14 @@ in der Info-Zeile vermerkt.
                             res["blocks"],
                             getattr(user_valves, "compare_side_by_side", True),
                         )
+                        await self._slider_add(
+                            slider,
+                            emitter,
+                            slider_size,
+                            f"Bild {i}/{total}",
+                            item.get("raw"),
+                            res.get("images_raw") or [],
+                        )
                         if res["refined"]:
                             block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
                         if user_valves.show_prompt:
@@ -5804,6 +6028,8 @@ in der Info-Zeile vermerkt.
                 summary += f" · {elapsed}"
             if r.get("defaults_note"):
                 used.append(r["defaults_note"])
+            if slider.get("note"):
+                used.append(slider["note"])
             if state.get("lost"):
                 used.append(
                     "Hinweis: die GPU-Slot-Lease war zwischenzeitlich verfallen "
@@ -7025,6 +7251,8 @@ in der Info-Zeile vermerkt.
             "used": info + used,
             "head": head,
             "original": original,
+            # v0.18.0: the input image for the slider (also without a link)
+            "original_raw": images_in[0][0] if (h.get("image") and images_in) else None,
             "slot_tag": str(
                 ctx["metadata"].get("chat_id") or f"comfy-{random.randint(10000, 99999)}"
             ),
@@ -7054,6 +7282,8 @@ in der Info-Zeile vermerkt.
         end_reason = None
         cancelled = False
         abort_note = None
+        slider: dict = {}
+        slider_size = self._slider_settings(user_valves)
         try:
             if r["head"]:
                 yield r["head"]
@@ -7113,6 +7343,14 @@ in der Info-Zeile vermerkt.
                             res["blocks"],
                             getattr(user_valves, "compare_side_by_side", True),
                         )
+                        await self._slider_add(
+                            slider,
+                            emitter,
+                            slider_size,
+                            f"Nr. {num}",
+                            r.get("original_raw"),
+                            res.get("images_raw") or [],
+                        )
                         if res["refined"]:
                             block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
                         if user_valves.show_prompt:
@@ -7163,6 +7401,8 @@ in der Info-Zeile vermerkt.
                     )
                 summary += f" · {elapsed}"
             used = list(r["used"])
+            if slider.get("note"):
+                used.append(slider["note"])
             if state.get("lost"):
                 used.append(
                     "Hinweis: die GPU-Slot-Lease war zwischenzeitlich verfallen "
