@@ -1,7 +1,7 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.17.1
+version: 0.17.2
 license: MIT
 description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
@@ -591,6 +591,22 @@ v0.17.1
   is reused for every block of a series. With store_images_as_files
   off or a failed store, the original is left out and the hint line
   says so.
+
+v0.17.2
+- Bug fix: chats without typed text could end up with an empty title.
+  After the first answer in a new chat Open WebUI always sets the
+  title itself (background_tasks_handler): with "current model" as the
+  task model it asks this pipe, which answered "ComfyUI" - no JSON, so
+  Open WebUI fell back to the text of the first message, which is
+  empty. The title the pipe had set during the run was overwritten
+  (seen with five images; info line said "Titel gesetzt").
+- The pipe now answers the title task itself (_title_task): if the
+  first user message holds no prompt (flags only or nothing), it
+  returns {"title": ...} - the title it set during the run if the chat
+  has one of the form "YYYYMMDD HH:MM ...", else a new one in that
+  form. With a prompt it answers as before, so the prompt stays the
+  title. Only works while the task model is "current model"; with
+  another task model the pipe never sees the request.
 """
 
 import asyncio
@@ -3410,6 +3426,9 @@ in der Info-Zeile vermerkt.
         _slot_ctx: Optional[dict] = None,
     ):
         if __task__:
+            # v0.17.2: answer the title task ourselves (see _title_task)
+            if "title_generation" in str(__task__):
+                return await self._title_task(body, __metadata__ or {})
             return "ComfyUI"
         _slot_ctx = (
             _slot_ctx
@@ -4010,6 +4029,57 @@ in der Info-Zeile vermerkt.
         for k in bare:
             flags.pop(k, None)
         return flags
+
+    async def _title_task(self, body: dict, metadata: dict) -> str:
+        """v0.17.2: answer Open WebUI's title task. Open WebUI reads a JSON
+        {"title": ...} from the answer; anything else makes it fall back to
+        the text of the first message (routers/tasks.py, middleware.py in
+        v0.12.5). Chats without a prompt get the date title - the one set
+        during the run if the chat already has it; chats with a prompt
+        get the fallback, i.e. the prompt."""
+        task_body = metadata.get("task_body") or {}
+        messages = task_body.get("messages") or []
+        first = next(
+            (m for m in messages if isinstance(m, dict) and m.get("role") == "user"),
+            None,
+        )
+        if first is None:
+            return "ComfyUI"
+        prompt, _flags = self._parse_flags(_strip_wrappers(self._message_text(first)))
+        if prompt.strip():
+            return "ComfyUI"
+        chat_id = task_body.get("chat_id") or metadata.get("chat_id")
+        title = ""
+        if chat_id:
+            try:
+                from open_webui.models.chats import Chats
+
+                chat = Chats.get_chat_by_id(chat_id)
+                if inspect.isawaitable(chat):
+                    chat = await chat
+                existing = getattr(chat, "title", None)
+                if existing is None and isinstance(chat, dict):
+                    existing = chat.get("title")
+                existing = str(existing or "")
+                if re.match(r"^\d{8} \d{2}:\d{2} \S", existing):
+                    title = existing
+            except Exception:
+                pass
+        if not title:
+            pipe_id = str(body.get("model", "")).split(".")[-1]
+            try:
+                _wf, name = self._load(pipe_id)
+            except Exception:
+                name = ""
+            model_meta = metadata.get("model")
+            label = (
+                (model_meta.get("name") if isinstance(model_meta, dict) else None)
+                or name
+                or pipe_id
+                or "ComfyUI"
+            )
+            title = time.strftime("%Y%m%d %H:%M") + f" {label}"
+        return json.dumps({"title": title}, ensure_ascii=False)
 
     async def _auto_title(self, metadata, name: str, pipe_id: str, used: list):
         """Title "YYYYMMDD HH:MM <model>" for chats without typed text.
