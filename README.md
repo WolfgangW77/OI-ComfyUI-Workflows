@@ -79,6 +79,11 @@ Optionally the pipe shares the GPU with chat models through the
   applies to all, otherwise each gets a new one. A failed image is reported
   and the next one follows; three failures in a row end the request. More
   images than allowed are refused as a whole. The workflows need no change.
+- **Original next to the result.** With several input images, and in image
+  series with an input image, every result block shows the original again
+  first (user valve `show_original`, default on). It links the file Open
+  WebUI already stored on upload, so nothing is copied; only when no file id
+  fits (e.g. a temporary chat) the original is stored once per request.
 - **Aspect ratio from the image.** For workflows with an image input the
   output format follows the attached image: the pipe reads its dimensions
   and picks the closest entry from the `ResolutionSelector` (or sets
@@ -471,7 +476,9 @@ hold the actual instruction.
 **User valves** (slider icon in the chat): `aspect_ratio`, `megapixels`,
 `batch_size`, `steps`, `seed`, `translate`, `show_prompt`, `auto_ar`,
 `series_words` (prompt length for image series, default 60),
-`voice_commands` (spoken commands at the end of a dictation, default off).
+`voice_commands` (spoken commands at the end of a dictation, default off),
+`show_original` (show the original again before every result with several
+input images and in image series, default on).
 
 Precedence for the aspect ratio, first match wins: `--ar` in the message or
 saved defaults, then the attached image (if `auto_ar` is on), then the
@@ -492,7 +499,7 @@ saved defaults, then the attached image (if `auto_ar` is on), then the
 
 ## A note on Open WebUI internals
 
-Four things rely on Open WebUI internals or behaviour rather than a public
+Five things rely on Open WebUI internals or behaviour rather than a public
 API:
 
 - storing images as files (`open_webui.models.files`,
@@ -504,6 +511,10 @@ API:
   piece by piece, sending edited assistant messages as part of the history,
   and resending images of earlier user messages as base64 (checked against
   the Open WebUI v0.12.5 source and in the live setup)
+- showing the original again (`show_original`): the file ids of the
+  attached images in `__metadata__["user_message"]["files"]`, for `--los`
+  the message from `Chats.get_message_by_id_and_message_id` (checked
+  against the Open WebUI v0.12.5 source)
 
 The first two are wrapped so that a changed internal API degrades gracefully
 (images fall back to inline Base64, titles are simply not set) and the reason
@@ -511,8 +522,9 @@ shows up in the info line. For the third, a changed format would let
 memories or chat summaries reach the image prompt again; the info line notes
 every time such a block was removed. For the fourth, a change would show as
 images arriving only at the end, edits to a list being ignored, or `--los`
-asking for an image again. If an Open WebUI update breaks one of them, that
-is where to look.
+asking for an image again. For the fifth, the original is stored as a new
+file once per request instead, and the info line says so. If an Open WebUI
+update breaks one of them, that is where to look.
 
 ## Versioning
 

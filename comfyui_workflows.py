@@ -1,7 +1,7 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.17.0
+version: 0.17.1
 license: MIT
 description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
@@ -570,6 +570,27 @@ v0.17.0 (part 2: style templates)
   instead of being overwritten; a broken style file is never written.
 - Info line: "Stil: name (title)"; defaults replaced by the style are
   marked as overridden.
+
+v0.17.1
+- Several input images and series with an input image show the
+  original again in every result block ("*Original*", then the
+  result), so before and after can be compared directly. New user
+  valve show_original (default on).
+- No new copy: the original is linked to the file Open WebUI already
+  stored on upload (/api/v1/files/<id>/content). The file ids come
+  from __metadata__["user_message"]["files"], filtered to images like
+  the frontend does when it builds the image parts - same list, same
+  order as the images the pipe receives (Open WebUI v0.12.5 source,
+  Chat.svelte). Pairing original and result never depends on that
+  order anyway: the pipe keeps both in one list.
+- --los with the image of the earlier --serie message: the file ids of
+  that message come from the chat history
+  (Chats.get_message_by_id_and_message_id).
+- Fallback when no id fits (temporary chat, counts differ, lookup
+  fails): the original is stored ONCE per request and that one address
+  is reused for every block of a series. With store_images_as_files
+  off or a failed store, the original is left out and the hint line
+  says so.
 """
 
 import asyncio
@@ -1462,6 +1483,14 @@ class Pipe:
                 "in Kürzel umsetzen."
             ),
         )
+        show_original: bool = Field(
+            default=True,
+            description=(
+                "Mehrere Eingabebilder und Serien mit Eingabebild: das Original "
+                "vor jedem Ergebnis noch einmal zeigen (Verweis auf die schon "
+                "hochgeladene Datei, keine neue Kopie)."
+            ),
+        )
 
     def __init__(self):
         self.valves = self.Valves()
@@ -1987,6 +2016,108 @@ class Pipe:
             except Exception:
                 continue
         return found
+
+    async def _message_files(
+        self, metadata: dict, message: Optional[dict], current: bool
+    ) -> Optional[list]:
+        """v0.17.1: the file list Open WebUI keeps for a user message.
+        current=True: the message of this request (__metadata__
+        ["user_message"]). Otherwise the message is looked up by its id in
+        the chat history (--los with the image of the --serie message).
+        None if nothing can be read."""
+        if current:
+            files = (metadata.get("user_message") or {}).get("files")
+            return files if isinstance(files, list) else None
+        message_id = (message or {}).get("id")
+        chat_id = metadata.get("chat_id")
+        if not message_id or not chat_id:
+            return None
+        try:
+            from open_webui.models.chats import Chats
+
+            func = getattr(Chats, "get_message_by_id_and_message_id", None)
+            if func is None:
+                return None
+            found = func(chat_id, message_id)
+            if inspect.isawaitable(found):
+                found = await found
+        except Exception:
+            return None
+        files = found.get("files") if isinstance(found, dict) else None
+        return files if isinstance(files, list) else None
+
+    @staticmethod
+    def _image_file_urls(files: list) -> list:
+        """v0.17.1: one address per image file, in list order - filtered
+        like the frontend filters message.files when it builds the image
+        parts (type "image" or an image content type). None where an
+        entry has no usable file id (e.g. a data URL in a temporary
+        chat)."""
+        urls: list = []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            ctype = str(
+                f.get("content_type")
+                or ((f.get("file") or {}).get("meta") or {}).get("content_type")
+                or ""
+            ).lower()
+            if f.get("type") != "image" and not (
+                ctype.startswith("image/") and "svg" not in ctype
+            ):
+                continue
+            url = str(f.get("url") or "")
+            m = re.match(r"^/api/v1/files/([^/?#]+)/content", url)
+            fid = m.group(1) if m else ("" if url.startswith("data:") else f.get("id"))
+            if isinstance(fid, str) and re.fullmatch(r"[A-Za-z0-9_-]+", fid):
+                urls.append(f"/api/v1/files/{fid}/content")
+            else:
+                urls.append(None)
+        return urls
+
+    async def _originals(
+        self,
+        metadata: dict,
+        images: list,
+        user_id,
+        user_valves,
+        notes: list,
+        message: Optional[dict] = None,
+        current: bool = True,
+    ) -> list:
+        """v0.17.1: a markdown block per input image that shows the
+        original again ("" where it cannot be shown). Links the file Open
+        WebUI stored on upload; only if no id fits, the image is stored
+        once here (the caller reuses the address for a whole series).
+        Notes go to the hint/info line."""
+        if not images or not getattr(user_valves, "show_original", True):
+            return []
+        files = await self._message_files(metadata or {}, message, current)
+        urls = self._image_file_urls(files) if files is not None else []
+        if len(urls) != len(images):
+            urls = [None] * len(images)
+        out: list[str] = []
+        stored = 0
+        missing = 0
+        for (raw, fname), url in zip(images, urls):
+            if not url and self.valves.store_images_as_files:
+                url, _err = await self._store_image(raw, "original_" + fname, user_id)
+                if url:
+                    stored += 1
+            if url:
+                out.append(f"*Original*\n\n![Original]({url})")
+            else:
+                out.append("")
+                missing += 1
+        if stored:
+            notes.append(
+                f"Original {stored}× neu abgelegt (keine passende Datei-ID von Open WebUI)"
+            )
+        if missing:
+            notes.append(
+                "Original nicht angezeigt (keine Datei-ID, Ablegen nicht möglich)"
+            )
+        return out
 
     def _system_prompt(self, body: dict) -> tuple[str, bool, bool]:
         """Fetch the workspace model's system prompt from the messages.
@@ -5406,6 +5537,13 @@ in der Info-Zeile vermerkt.
                 f"{last_err}"
             )
 
+        # v0.17.1: the original again in front of every result
+        originals = await self._originals(
+            m["metadata"], images_in, m["user_id"], user_valves, used
+        )
+        for item, original in zip(items, originals):
+            item["original"] = original
+
         return self._multi_render(
             {
                 **m,
@@ -5515,7 +5653,10 @@ in der Info-Zeile vermerkt.
                         ok_count += 1
                         image_count += len(res["blocks"])
                         streak = 0
-                        block = head + "\n\n" + "\n\n".join(res["blocks"])
+                        block = head + "\n\n"
+                        if item.get("original"):
+                            block += item["original"] + "\n\n"
+                        block += "\n\n".join(res["blocks"])
                         if res["refined"]:
                             block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
                         if user_valves.show_prompt:
@@ -6644,8 +6785,11 @@ in der Info-Zeile vermerkt.
         # Input image: the one attached to --los wins, else the one from
         # the --serie message (Open WebUI resends it as base64)
         images_in = self._extract_images(ctx["body"])
+        image_msg = None
         if not images_in and serie_msg is not None:
             images_in = self._images_from_message(serie_msg)
+            if images_in:
+                image_msg = serie_msg
         # v0.16.0: a series takes exactly one photo
         if ctx["h"].get("image") and len(images_in) > 1:
             return self._series_one_image_text(len(images_in))
@@ -6655,7 +6799,7 @@ in der Info-Zeile vermerkt.
         )
         hints.extend(plan["notes"])
         return await self._series_prepare_render(
-            ctx, entries, eff, images_in, plan, None
+            ctx, entries, eff, images_in, plan, None, image_msg=image_msg
         )
 
     def _series_item_ratio(self, plan: dict, line_ar: Optional[str], num: int, hints: list):
@@ -6679,6 +6823,7 @@ in der Info-Zeile vermerkt.
         images_in: list,
         plan: dict,
         list_block: Optional[str],
+        image_msg: Optional[dict] = None,
     ):
         """Shared preparation for --los and --nowait: apply every setting
         that is the same for all images, upload the input image once, then
@@ -6744,6 +6889,22 @@ in der Info-Zeile vermerkt.
             ratio, label = self._series_item_ratio(plan, line_ar, num, hints)
             items.append({"num": num, "prompt": text, "ratio": ratio, "label": label})
 
+        # v0.17.1: the one input image, shown again before every result -
+        # one address for the whole series (image_msg: image of the
+        # earlier --serie message)
+        original = ""
+        if h.get("image") and images_in:
+            originals = await self._originals(
+                ctx["metadata"],
+                images_in[:1],
+                ctx["user_id"],
+                user_valves,
+                hints,
+                message=image_msg,
+                current=image_msg is None,
+            )
+            original = originals[0] if originals else ""
+
         head = prefix
         if hints:
             head += "*Hinweise: " + " · ".join(hints) + "*\n\n"
@@ -6760,6 +6921,7 @@ in der Info-Zeile vermerkt.
             "megapixels": megapixels,
             "used": info + used,
             "head": head,
+            "original": original,
             "slot_tag": str(
                 ctx["metadata"].get("chat_id") or f"comfy-{random.randint(10000, 99999)}"
             ),
@@ -6843,9 +7005,10 @@ in der Info-Zeile vermerkt.
                         ok_count += 1
                         image_count += len(res["blocks"])
                         streak = 0
-                        block = f"{head}\n\n{item['prompt']}\n\n" + "\n\n".join(
-                            res["blocks"]
-                        )
+                        block = f"{head}\n\n{item['prompt']}\n\n"
+                        if r.get("original"):
+                            block += r["original"] + "\n\n"
+                        block += "\n\n".join(res["blocks"])
                         if res["refined"]:
                             block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
                         if user_valves.show_prompt:
