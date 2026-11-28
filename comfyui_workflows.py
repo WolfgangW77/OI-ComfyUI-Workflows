@@ -1,7 +1,7 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.18.1
+version: 0.18.2
 license: MIT
 description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
@@ -654,6 +654,13 @@ v0.18.1
   keeps the full width; below 560 px width the page falls back to one
   column. Every slider keeps its own line, direction and full screen
   button; the height cap (60 % of the screen) applies per slider.
+
+v0.18.2
+- The single-image path (one input image, no series) gets the same
+  comparison: table "Original | Ergebnis" (one row per result image
+  with --batch) and the slider grid, under the same user valves
+  (show_original, compare_side_by_side, compare_slider,
+  slider_columns). Workflows without an image input are unchanged.
 """
 
 import asyncio
@@ -4195,8 +4202,32 @@ in der Info-Zeile vermerkt.
                         "(Alpaka neu gestartet?) — der Auftrag lief trotzdem weiter"
                     )
 
+                # v0.18.2: original next to the result and the slider, as
+                # for several images and series
+                original_md = ""
+                if h.get("image") and images_in:
+                    originals = await self._originals(
+                        __metadata__ or {}, images_in[:1], user_id, user_valves, used
+                    )
+                    original_md = originals[0] if originals else ""
+                    slider: dict = {"cols": self._slider_columns(user_valves)}
+                    await self._slider_add(
+                        slider,
+                        __event_emitter__,
+                        self._slider_settings(user_valves),
+                        name,
+                        images_in[0][0],
+                        res.get("images_raw") or [],
+                    )
+                    if slider.get("note"):
+                        used.append(slider["note"])
+
                 await self._emit(__event_emitter__, "Fertig", done=True)
-                out = "\n\n".join(res["blocks"])
+                out = self._compare_block(
+                    original_md,
+                    res["blocks"],
+                    getattr(user_valves, "compare_side_by_side", True),
+                )
                 if res["refined"]:
                     out += f"\n\n---\n\n**Verwendeter Prompt:**\n\n{res['refined']}"
                 defaults_note = self._defaults_note(defaults, msg_flags, user_valves)
