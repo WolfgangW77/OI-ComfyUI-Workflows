@@ -1,7 +1,7 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.17.2
+version: 0.17.3
 license: MIT
 description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
@@ -607,6 +607,17 @@ v0.17.2
   form. With a prompt it answers as before, so the prompt stays the
   title. Only works while the task model is "current model"; with
   another task model the pipe never sees the request.
+
+v0.17.3
+- Original and result side by side: with show_original the block is a
+  markdown table (column "Original" left, "Ergebnis" right). Several
+  result images (--batch) get one row each, the original repeated on
+  the left. Open WebUI lets both images share the width of the chat
+  column, in proportion to their real size (tested live 2026-11-28);
+  equal halves cannot be set from markdown.
+- New user valve compare_side_by_side (default on); off = stacked as
+  in v0.17.1. A result block that is not a single line falls back to
+  stacked.
 """
 
 import asyncio
@@ -1507,6 +1518,13 @@ class Pipe:
                 "hochgeladene Datei, keine neue Kopie)."
             ),
         )
+        compare_side_by_side: bool = Field(
+            default=True,
+            description=(
+                "Mit show_original: Original und Ergebnis nebeneinander als "
+                "Tabelle (je Ergebnisbild eine Zeile). Aus = untereinander."
+            ),
+        )
 
     def __init__(self):
         self.valves = self.Valves()
@@ -2101,7 +2119,7 @@ class Pipe:
         message: Optional[dict] = None,
         current: bool = True,
     ) -> list:
-        """v0.17.1: a markdown block per input image that shows the
+        """v0.17.1: a markdown image per input image that shows the
         original again ("" where it cannot be shown). Links the file Open
         WebUI stored on upload; only if no id fits, the image is stored
         once here (the caller reuses the address for a whole series).
@@ -2121,7 +2139,7 @@ class Pipe:
                 if url:
                     stored += 1
             if url:
-                out.append(f"*Original*\n\n![Original]({url})")
+                out.append(f"![Original]({url})")
             else:
                 out.append("")
                 missing += 1
@@ -2134,6 +2152,20 @@ class Pipe:
                 "Original nicht angezeigt (keine Datei-ID, Ablegen nicht möglich)"
             )
         return out
+
+    @staticmethod
+    def _compare_block(original: str, blocks: list, side_by_side: bool) -> str:
+        """v0.17.3: the result images of one job, with the original if
+        there is one. Side by side: a table, one row per result image,
+        the original repeated on the left. Stacked (valve off, or a
+        block that does not fit into a table cell): "*Original*", the
+        original, then the results."""
+        if not original:
+            return "\n\n".join(blocks)
+        if side_by_side and blocks and all("\n" not in b for b in blocks):
+            rows = "\n".join(f"| {original} | {b} |" for b in blocks)
+            return "| Original | Ergebnis |\n|---|---|\n" + rows
+        return "*Original*\n\n" + original + "\n\n" + "\n\n".join(blocks)
 
     def _system_prompt(self, body: dict) -> tuple[str, bool, bool]:
         """Fetch the workspace model's system prompt from the messages.
@@ -5723,10 +5755,11 @@ in der Info-Zeile vermerkt.
                         ok_count += 1
                         image_count += len(res["blocks"])
                         streak = 0
-                        block = head + "\n\n"
-                        if item.get("original"):
-                            block += item["original"] + "\n\n"
-                        block += "\n\n".join(res["blocks"])
+                        block = head + "\n\n" + self._compare_block(
+                            item.get("original", ""),
+                            res["blocks"],
+                            getattr(user_valves, "compare_side_by_side", True),
+                        )
                         if res["refined"]:
                             block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
                         if user_valves.show_prompt:
@@ -7075,10 +7108,11 @@ in der Info-Zeile vermerkt.
                         ok_count += 1
                         image_count += len(res["blocks"])
                         streak = 0
-                        block = f"{head}\n\n{item['prompt']}\n\n"
-                        if r.get("original"):
-                            block += r["original"] + "\n\n"
-                        block += "\n\n".join(res["blocks"])
+                        block = f"{head}\n\n{item['prompt']}\n\n" + self._compare_block(
+                            r.get("original", ""),
+                            res["blocks"],
+                            getattr(user_valves, "compare_side_by_side", True),
+                        )
                         if res["refined"]:
                             block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
                         if user_valves.show_prompt:
