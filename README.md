@@ -79,11 +79,39 @@ Optionally the pipe shares the GPU with chat models through the
   applies to all, otherwise each gets a new one. A failed image is reported
   and the next one follows; three failures in a row end the request. More
   images than allowed are refused as a whole. The workflows need no change.
-- **Original next to the result.** With several input images, and in image
-  series with an input image, every result block shows the original again
+- **Edit series.** `--editserie` sends the attached image(s) through a list
+  of editors from the user valve `edit_series_models` (comma separated, a
+  unique part of the name is enough, an exact name wins). An editor is a
+  workflow of this pipe or a workspace model built on one – its system
+  prompt is the edit instruction (own models only; admins can use all).
+  For a workflow the pipe takes the system prompt and display name set
+  directly on that model in the admin settings; both the display name and
+  the file name can be used in the list.
+  The model the message goes to does not matter. Image 1 goes through
+  every editor, then image 2 …; per image a table `Editor | Original |
+  Ergebnis`, streamed as each job finishes, one GPU slot for all. Typed
+  text is appended to every system prompt and translated once; typed flags
+  apply to every editor, saved defaults come from each editor's workflow.
+  Unknown or ambiguous entries stop everything before the first job; an
+  editor that failed twice is skipped for the remaining images; three
+  failures in a row end the series. Images × editors above `max_edit_jobs`
+  (default 24) are refused as a whole.
+- **Original next to the result.** For workflows with an image input
+  (one image, several images, image series) every result block shows the original again
   first (user valve `show_original`, default on). It links the file Open
   WebUI already stored on upload, so nothing is copied; only when no file id
   fits (e.g. a temporary chat) the original is stored once per request.
+  By default original and result stand side by side in a table, one row
+  per result image (`compare_side_by_side`, off = stacked).
+- **Before/after slider.** Below the answer every result with an original
+  gets a slider: drag the dividing line (mouse, finger, arrow keys), switch
+  it between vertical and horizontal, full screen button. It is an Open
+  WebUI embed (sandboxed iframe) with JPEG previews embedded in the page
+  (`slider_size`, default 1024 px), so it adds no files but makes the chat
+  entry larger (roughly 100–300 KB per slider). User valve
+  `compare_slider`, default on. Needs Pillow (ships with Open WebUI). All
+  sliders of an answer sit in one grid, `slider_columns` columns (default
+  2, never more than there are sliders).
 - **Aspect ratio from the image.** For workflows with an image input the
   output format follows the attached image: the pipe reads its dimensions
   and picks the closest entry from the `ResolutionSelector` (or sets
@@ -124,6 +152,9 @@ Optionally the pipe shares the GPU with chat models through the
   overwrite each other's input image.
 - **Auto titles for image-only chats.** Chats without typed text get
   `YYYYMMDD HH:MM <model name>` as title – only if they have none yet.
+  Open WebUI sets the title again after the first answer; with the task
+  model set to "current model" it asks the pipe, which then returns the
+  same title (otherwise an image-only chat could end up untitled).
 - **Images stored as files** in Open WebUI's file storage (with automatic
   fallback to inline Base64), with the MIME type taken from the file name
   (PNG, JPEG, WebP, GIF).
@@ -203,6 +234,7 @@ LoRA slot numbers can shift, and stale defaults may need a `--reset`.
 | `--arauto 0/1` | Aspect ratio from the attached image off/on (image workflows only) |
 | `brief --serie 10` | Let the prompt LLM write a list of 10 prompts (see [Image series](#image-series)) |
 | `--los`, `--los 1,3,7` | Render the latest prompt list in the chat, or a selection of it |
+| images + `--editserie` | Send every attached image through the editors in `edit_series_models` |
 | flags only, no prompt | Save these flags as defaults |
 | `--flag` without value | Reset that one entry (permanently when saving, once when rendering) |
 
@@ -449,6 +481,7 @@ becomes the brief "Eine Katze läuft über eine Straße" with
 | `max_batch` | `8` | Upper limit for `--batch` |
 | `max_batch_audio` | `4` | Upper limit for `--batch` in audio workflows |
 | `max_images` | `8` | Maximum number of attached images per request for image workflows (one job per image); more are refused as a whole. Image series take exactly one image |
+| `max_edit_jobs` | `24` | Edit series: maximum jobs per request (images × editors, `--batch` not counted); more are refused as a whole |
 | `retry_on_error` | on | Retry once on a ComfyUI execution error |
 | `store_images_as_files` | on | Store images in Open WebUI's file storage instead of inline Base64 |
 | `ollama_url` | `http://host.docker.internal:11435` | Base URL for translation – Alpaka by default; without Alpaka Ollama directly (usually port 11434) |
@@ -478,7 +511,11 @@ hold the actual instruction.
 `series_words` (prompt length for image series, default 60),
 `voice_commands` (spoken commands at the end of a dictation, default off),
 `show_original` (show the original again before every result with several
-input images and in image series, default on).
+input images and in image series, default on), `compare_side_by_side`
+(original and result as a table side by side, default on),
+`compare_slider` / `slider_size` / `slider_columns` (before/after
+sliders with the answer, default on / 1024 px / 2 columns),
+`edit_series_models` (editors for `--editserie`, comma separated).
 
 Precedence for the aspect ratio, first match wins: `--ar` in the message or
 saved defaults, then the attached image (if `auto_ar` is on), then the
@@ -499,22 +536,31 @@ saved defaults, then the attached image (if `auto_ar` is on), then the
 
 ## A note on Open WebUI internals
 
-Five things rely on Open WebUI internals or behaviour rather than a public
+Seven things rely on Open WebUI internals or behaviour rather than a public
 API:
 
 - storing images as files (`open_webui.models.files`,
   `open_webui.storage.provider`)
-- setting chat titles (`open_webui.models.chats`)
+- setting chat titles (`open_webui.models.chats`) and answering Open WebUI's
+  title task with `{"title": ...}`
 - recognising what Open WebUI itself writes into the system message (the
   `<memory_context>` block, the `[CONVERSATION SUMMARY]` prefix)
 - image series: Open WebUI streaming an async generator returned by a pipe
   piece by piece, sending edited assistant messages as part of the history,
   and resending images of earlier user messages as base64 (checked against
   the Open WebUI v0.12.5 source and in the live setup)
+- the before/after slider: the `embeds` event and how Open WebUI shows
+  embeds (sandboxed iframe, height via `postMessage`, checked against the
+  Open WebUI v0.12.5 source)
 - showing the original again (`show_original`): the file ids of the
   attached images in `__metadata__["user_message"]["files"]`, for `--los`
   the message from `Chats.get_message_by_id_and_message_id` (checked
   against the Open WebUI v0.12.5 source)
+- edit series: the workspace models from
+  `open_webui.models.models.Models.get_models()`, the settings made
+  directly on workflow models from `Models.get_base_models()` (same id as
+  the model, empty `base_model_id`), and their system prompt in
+  `params["system"]` (checked against the Open WebUI v0.12.5 source)
 
 The first two are wrapped so that a changed internal API degrades gracefully
 (images fall back to inline Base64, titles are simply not set) and the reason
@@ -522,8 +568,11 @@ shows up in the info line. For the third, a changed format would let
 memories or chat summaries reach the image prompt again; the info line notes
 every time such a block was removed. For the fourth, a change would show as
 images arriving only at the end, edits to a list being ignored, or `--los`
-asking for an image again. For the fifth, the original is stored as a new
-file once per request instead, and the info line says so. If an Open WebUI
+asking for an image again. For the fifth, the slider would simply not
+appear. For the sixth, the original is stored as a new file once per
+request instead, and the info line says so. For the seventh, only
+workflows can be named in `edit_series_models` any more, and the answer
+says why. If an Open WebUI
 update breaks one of them, that is where to look.
 
 ## Versioning

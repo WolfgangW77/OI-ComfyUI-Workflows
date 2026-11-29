@@ -1,9 +1,9 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.18.2
+version: 0.19.1
 license: MIT
-description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
+description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, edit series (--editserie: every image through a list of editor models), audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
 requirements: aiohttp
 
 Written with AI assistance (Claude by Anthropic); reviewed and maintained
@@ -661,6 +661,36 @@ v0.18.2
   with --batch) and the slider grid, under the same user valves
   (show_original, compare_side_by_side, compare_slider,
   slider_columns). Workflows without an image input are unchanged.
+
+v0.19.0
+- Edit series: --editserie sends the attached image(s) through a list
+  of editors from the new user valve edit_series_models (comma
+  separated, a unique part of the name is enough, an exact name wins).
+  An editor is a workflow of this pipe or a workspace model built on
+  one (own models only, admins: all); its system prompt is the edit
+  instruction. The model the message goes to does not matter.
+- Order: image 1 through every editor, then image 2 ... One GPU slot
+  for everything, every result streamed as soon as it is there. Per
+  image a table "Editor | Original | Ergebnis".
+- Typed text is appended to every system prompt and translated once
+  (the system prompts are expected to be English). Typed flags apply to
+  every editor; saved defaults come from each editor's own workflow.
+- Errors: an unknown or ambiguous list entry stops everything before
+  the first job; a failed job only marks its cell; an editor that
+  failed twice is skipped for the remaining images; three failures in
+  a row end the series.
+- New admin valve max_edit_jobs (default 24): images x editors above it
+  are refused as a whole.
+
+v0.19.1
+- Fixed: in an edit series, workflows used directly as a model ran
+  without their system prompt (empty prompt, the image came back
+  unchanged). Normally Open WebUI sends that prompt with the message;
+  for the editors of an edit series the pipe now reads the settings
+  made directly on the workflow model itself (Models.get_base_models():
+  system prompt and display name). The display name can be used in
+  edit_series_models as well as the file name. Settings that are
+  switched off are not used.
 """
 
 import asyncio
@@ -729,6 +759,7 @@ SERIES_FLAGS = {"serie", "nowait", "los"}  # commands, never stored as defaults
 SERIES_DEFAULT_COUNT = 10  # --serie without a number
 SERIES_WORDS_MAX = 500  # upper bound for --words / series_words
 SERIES_FAIL_STREAK = 3  # failed images in a row that end a series
+EDIT_SERIES_SKIP_AFTER = 2  # v0.19.0: failures after which an editor is skipped
 
 # v0.16.1: queue texts of the Ollama-Status filter (v0.13.2), copied so
 # that the series list request shows the usual status line. Keep in sync
@@ -1310,7 +1341,8 @@ COMMAND_FLAGS = {
     "serie",
     "nowait",
     "los",
-}  # admin clean-up + handover + image series (v0.14.0)
+    "editserie",
+}  # admin clean-up + handover + image series (v0.14.0) + edit series (v0.19.0)
 
 # Chat titles that count as "no title yet" (compared in lower case)
 EMPTY_TITLES = {"", "new chat", "neuer chat"}
@@ -1442,6 +1474,14 @@ class Pipe:
                 "Höchstzahl angehängter Bilder pro Anfrage bei Workflows mit "
                 "Bildeingang (je Bild ein Auftrag, gleicher Prompt). Mehr Bilder "
                 "lehnt die Pipe komplett ab."
+            ),
+        )
+        max_edit_jobs: int = Field(
+            default=24,
+            description=(
+                "Edit-Serie (--editserie): Höchstzahl Aufträge pro Anfrage "
+                "(Bilder × Editoren, --batch zählt nicht). Mehr lehnt die "
+                "Pipe komplett ab."
             ),
         )
         retry_on_error: bool = Field(
@@ -1647,6 +1687,15 @@ class Pipe:
         slider_columns: int = Field(
             default=2,
             description="Slider: Anzahl Spalten (1–4), nie mehr als Slider vorhanden sind.",
+        )
+        edit_series_models: str = Field(
+            default="",
+            description=(
+                "Edit-Serie (--editserie): Editoren, durch die jedes Bild "
+                "geschickt wird, kommagetrennt — eindeutige Teile von "
+                "Workflow- oder eigenen Modellnamen (deren Systemprompt ist "
+                "die Anweisung)."
+            ),
         )
         compare_side_by_side: bool = Field(
             default=True,
@@ -2952,6 +3001,7 @@ class Pipe:
             "los",  # v0.14.0: image series
             "words",  # v0.14.0: image series (prompt length)
             "bildart",  # v0.14.1: image series (edit/control)
+            "editserie",  # v0.19.0: edit series
         }
         known |= {f"lora{i}" for i in range(1, len(h["loras"]) + 1)}
         known |= set(h["markers"])
@@ -3263,6 +3313,27 @@ anderen; jedes Ergebnis erscheint, sobald es fertig ist.
 - Sind mehr Fotos angehängt als erlaubt, rendert die Pipe gar nichts.
 - Bildserien (`--serie`, `--los`) nehmen genau ein Foto.
 
+## Edit-Serie: Fotos durch mehrere Editoren
+
+`--editserie` schickt die angehängten Fotos (eins oder mehrere) durch
+die Editoren aus der Chat-Steuerung, Feld `edit_series_models`,
+kommagetrennt, z. B. `Katze_zu_Shadow, Katze_zu_Poncho`. Ein Editor ist
+ein Workflow oder ein eigenes Arbeitsbereichsmodell darauf (dessen
+Systemprompt ist die Anweisung); ein eindeutiger Teil des Namens
+genügt, ein exakter Name gewinnt. An welches Modell die Nachricht
+geht, ist egal.
+
+- Reihenfolge: Foto 1 durch alle Editoren, dann Foto 2 usw.; je Foto
+  eine Tabelle Editor | Original | Ergebnis.
+- Getippter Text wird an jeden Systemprompt angehängt und nur er wird
+  übersetzt. Kürzel gelten für alle Editoren, gespeicherte Vorgaben je
+  Workflow des Editors.
+- Unbekannte oder mehrdeutige Einträge: es startet nichts. Ein
+  Editor, der zweimal scheitert, wird für die übrigen Fotos
+  übersprungen; nach drei Fehlschlägen in Folge ist Schluss.
+- Höchstens `max_edit_jobs` Aufträge (Fotos × Editoren, Admin-Valve,
+  Standard 24).
+
 ## Bildserien
 
 Ein Sprachmodell schreibt aus einer Vorgabe mehrere englische
@@ -3332,7 +3403,8 @@ hinter dem Signalwort „Serie“:
 unter dem Bild -- anfangs anschalten!), `auto_ar` (Format aus dem
 angehängten Bild), `seed`, `steps`, `aspect_ratio`, `megapixels`,
 `batch_size`, `series_words` (Promptlänge bei Bildserien),
-`voice_commands` (Sprachbefehle beim Diktat).
+`voice_commands` (Sprachbefehle beim Diktat), `edit_series_models`
+(Editoren für `--editserie`).
 
 ## Gut zu wissen
 
@@ -3386,6 +3458,8 @@ danach ggf. `--reset`.
 ## Admin-Valves (Zahnrad an der Funktion)
 
 `comfy_url`, `timeout_seconds`, `max_batch` (Obergrenze für `--batch`),
+`max_images` (Fotos pro Anfrage), `max_edit_jobs` (Aufträge einer
+Edit-Serie),
 `ollama_url`, `translate_model`, `translate_keep_alive`,
 `translate_system` (verträgt ein Glossar), `lora_triggers`
 (`fragment | triggerwort` je Zeile), `store_images_as_files`,
@@ -3579,6 +3653,10 @@ in der Info-Zeile vermerkt.
                 if self.valves.series_model.strip()
                 else "⚠ Derzeit nicht verfügbar — Admin-Valve `series_model` ist leer."
             ),
+            "",
+            "**Edit-Serie:** Fotos anhängen und `--editserie` schicken — jedes Foto "
+            "geht durch die Editoren aus der Chat-Steuerung (`edit_series_models`, "
+            "kommagetrennt, Workflows oder eigene Modelle). Einzelheiten in `--anleitung`.",
         ]
         if voice:  # v0.15.0
             lines += [
@@ -3591,7 +3669,7 @@ in der Info-Zeile vermerkt.
             "",
             "**Zum Kopieren:** "
             + " ".join(f"`--{l}`" for l in sorted(listers))
-            + "  `--serie`  `--los`  `--anleitung`  `--reset`",
+            + "  `--serie`  `--los`  `--editserie`  `--anleitung`  `--reset`",
         ]
         if defaults:
             lines += [
@@ -3895,6 +3973,20 @@ in der Info-Zeile vermerkt.
                             )
                         out.append(txt)
             return "\n\n".join(out)
+
+        # --- Edit series (v0.19.0): own path, the chosen model does not
+        # matter (also audio or text-to-image workflows)
+        if "editserie" in flags:
+            return await self._editserie_entry(
+                body,
+                __user__,
+                __event_emitter__,
+                __metadata__,
+                pipe_id,
+                prompt,
+                flags,
+                user_valves,
+            )
 
         # --- Audio workflows (v0.17.0): own path ---
         if h.get("audio"):
@@ -6121,6 +6213,691 @@ in der Info-Zeile vermerkt.
             else:
                 text = (
                     f"Fertig: {ok_count}/{total} Bilder in "
+                    f"{_duration(time.monotonic() - started)}"
+                )
+            await self._emit(emitter, text, done=True)
+
+    # ------------------------------------------------------------------
+    # Edit series: every image through a list of editors (v0.19.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _cell(text: str) -> str:
+        """Text for a markdown table cell (no pipes, no line breaks)."""
+        return str(text).replace("|", "\\|").replace("\n", " ").strip()
+
+    def _max_edit_jobs(self) -> int:
+        """Admin valve max_edit_jobs, at least 1."""
+        try:
+            return max(1, int(self.valves.max_edit_jobs))
+        except (TypeError, ValueError):
+            return 24
+
+    async def _editserie_candidates(self, body: dict, user: dict) -> tuple[list, list]:
+        """Everything a list entry can name: the workflows of this pipe and
+        the workspace models built on them (own ones; admins: all).
+        Returns (candidates, notes). A candidate: kind, label, ident,
+        pipe_id, system.
+
+        Workspace models come from open_webui.models.models.Models
+        .get_models() (checked against the Open WebUI v0.12.5 source:
+        async, rows with id, user_id, base_model_id, name, params,
+        is_active). The system prompt is taken from params["system"],
+        where Open WebUI's model editor stores it. A workspace model
+        belongs to this pipe if its base_model_id is "<prefix>.<workflow
+        id>" with the prefix of the model this request was sent to."""
+        notes: list[str] = []
+        cands: list[dict] = []
+        pipe_ids: set = set()
+        for path in self._list_files():
+            pid = _slug(path.stem)
+            pipe_ids.add(pid)
+            cands.append(
+                {
+                    "kind": "Workflow",
+                    "label": path.stem,
+                    "ident": pid,
+                    "alt": path.stem,
+                    "pipe_id": pid,
+                    "system": "",
+                }
+            )
+        model_id = str(body.get("model", ""))
+        prefix = model_id.rsplit(".", 1)[0] if "." in model_id else ""
+        user_id = (user or {}).get("id")
+        is_admin = str((user or {}).get("role", "")).lower() == "admin"
+        def getter(row):
+            if isinstance(row, dict):
+                return lambda k: row.get(k)
+            return lambda k: getattr(row, k, None)
+
+        def system_of(params) -> str:
+            params = params or {}
+            if not isinstance(params, dict):
+                try:
+                    params = params.model_dump()
+                except Exception:
+                    params = {"system": getattr(params, "system", "")}
+            return _strip_wrappers(str(params.get("system") or ""))
+
+        try:
+            from open_webui.models.models import Models
+        except Exception as e:
+            notes.append(
+                f"Modelleinstellungen nicht lesbar ({type(e).__name__}: {e}) — "
+                "nur Workflows ohne Systemprompt auswählbar"
+            )
+            return cands, notes
+
+        # v0.19.1: settings made directly on a workflow model (admin
+        # settings -> models) live in a row whose id IS the model id and
+        # whose base_model_id is empty (Models.get_base_models(); Open
+        # WebUI's utils/models.py takes name and params.system from it,
+        # checked against the v0.12.5 source). Normally Open WebUI sends
+        # that system prompt with the message - for the editors of an
+        # edit series the pipe has to read it itself.
+        try:
+            base_rows = Models.get_base_models()
+            if inspect.isawaitable(base_rows):
+                base_rows = await base_rows
+        except Exception as e:
+            base_rows = []
+            notes.append(
+                f"Einstellungen der Workflow-Modelle nicht lesbar "
+                f"({type(e).__name__}: {e}) — Workflows ohne Systemprompt"
+            )
+        overrides: dict = {}
+        for row in base_rows or []:
+            get = getter(row)
+            row_id = str(get("id") or "")
+            if "." not in row_id or get("base_model_id"):
+                continue
+            row_prefix, row_pid = row_id.rsplit(".", 1)
+            if row_pid not in pipe_ids or (prefix and row_prefix != prefix):
+                continue
+            if get("is_active") is False:
+                continue  # switched off: name and prompt are not used
+            overrides[row_pid] = (str(get("name") or "").strip(), system_of(get("params")))
+        for c in cands:
+            if c["pipe_id"] in overrides:
+                shown, system = overrides[c["pipe_id"]]
+                if shown:
+                    c["label"] = shown  # the file name stays matchable (alt)
+                c["system"] = system
+
+        try:
+            rows = Models.get_models()
+            if inspect.isawaitable(rows):
+                rows = await rows
+        except Exception as e:
+            notes.append(
+                f"Arbeitsbereichsmodelle nicht lesbar ({type(e).__name__}: {e}) — "
+                "nur Workflows auswählbar"
+            )
+            return cands, notes
+        for row in rows or []:
+            get = getter(row)
+            base_id = str(get("base_model_id") or "")
+            if "." not in base_id:
+                continue
+            base_prefix, base_pid = base_id.rsplit(".", 1)
+            if base_pid not in pipe_ids or (prefix and base_prefix != prefix):
+                continue
+            if get("is_active") is False:
+                continue
+            if not is_admin and get("user_id") != user_id:
+                continue
+            cands.append(
+                {
+                    "kind": "Arbeitsbereichsmodell",
+                    "label": str(get("name") or get("id") or base_pid),
+                    "ident": str(get("id") or ""),
+                    "alt": "",
+                    "pipe_id": base_pid,
+                    "system": system_of(get("params")),
+                }
+            )
+        return cands, notes
+
+    def _editserie_resolve(self, entries: list, cands: list) -> tuple[list, str]:
+        """Match every list entry against the candidates: an exact name or
+        id wins, otherwise the entry has to be part of exactly one name or
+        id (case-insensitive). Returns (editors, error text or "")."""
+        editors: list = []
+        problems: list[str] = []
+        for entry in entries:
+            needle = entry.lower()
+            exact = [
+                c
+                for c in cands
+                if needle in (c["label"].lower(), c["ident"].lower(), c["alt"].lower())
+            ]
+            hits = exact or [
+                c
+                for c in cands
+                if needle in c["label"].lower()
+                or needle in c["ident"].lower()
+                or (c["alt"] and needle in c["alt"].lower())
+            ]
+            if len(hits) == 1:
+                editors.append(hits[0])
+            elif not hits:
+                problems.append(f"- `{entry}`: kein Workflow und kein eigenes Modell gefunden")
+            else:
+                shown = ", ".join(f"`{c['label']}` ({c['kind']})" for c in hits[:8])
+                more = f" und {len(hits) - 8} weitere" if len(hits) > 8 else ""
+                problems.append(f"- `{entry}` ist mehrdeutig: {shown}{more}")
+        if problems:
+            return [], (
+                "**Editserie nicht gestartet** — die Liste in der Chat-Steuerung "
+                "(`edit_series_models`) passt nicht:\n\n" + "\n".join(problems)
+                + "\n\nEin eindeutiger Teil des Namens genügt; ein exakter Name "
+                "gewinnt immer."
+            )
+        return editors, ""
+
+    async def _editserie_entry(
+        self,
+        body: dict,
+        __user__: Optional[dict],
+        __event_emitter__,
+        __metadata__: Optional[dict],
+        pipe_id: str,
+        prompt: str,
+        flags: dict,
+        user_valves,
+    ):
+        """--editserie: checks and preparation. Errors before the first job
+        come back as plain text, otherwise the streaming generator."""
+        if set(flags) & SERIES_FLAGS:
+            return (
+                "**`--editserie` lässt sich nicht mit `--serie`/`--los` "
+                "kombinieren.** Es wurde nichts gestartet."
+            )
+        raw_list = str(getattr(user_valves, "edit_series_models", "") or "")
+        entries = [e.strip() for e in re.split(r"[,\n;]", raw_list) if e.strip()]
+        if not entries:
+            return (
+                "**Keine Editoren eingetragen.** `--editserie` schickt die Bilder "
+                "durch die Modelle aus der Chat-Steuerung (Schieberegler-Symbol → "
+                "`edit_series_models`), kommagetrennt, zum Beispiel:\n\n"
+                "`Katze_zu_Shadow, Katze_zu_Poncho`"
+            )
+        images = self._extract_images(body)
+        if not images:
+            return (
+                "**`--editserie` braucht mindestens ein Bild.** Häng ein oder "
+                f"mehrere Fotos an (höchstens {self._max_images()})."
+            )
+        if len(images) > self._max_images():
+            return self._too_many_images_text(len(images))
+
+        user_id = (__user__ or {}).get("id")
+        cands, cand_notes = await self._editserie_candidates(body, __user__ or {})
+        picked, err = self._editserie_resolve(entries, cands)
+        if err:
+            return err + (("\n\n*" + " · ".join(cand_notes) + "*") if cand_notes else "")
+        jobs = len(images) * len(picked)
+        if jobs > self._max_edit_jobs():
+            return (
+                f"**Zu viele Aufträge:** {len(images)} Bild(er) × {len(picked)} "
+                f"Editoren = {jobs}, erlaubt sind höchstens {self._max_edit_jobs()} "
+                "(Admin-Valve `max_edit_jobs`). Es wurde nichts gestartet."
+            )
+
+        msg_flags = {k: v for k, v in flags.items() if k != "editserie"}
+        used: list[str] = list(cand_notes)
+        await self._emit(__event_emitter__, "Editserie: wird vorbereitet ...")
+        if not prompt:
+            await self._auto_title(__metadata__, "Editserie", pipe_id, used)
+
+        # Every editor once: workflow, system prompt, defaults, flags
+        editors: list = []
+        for c in picked:
+            label = c["label"]
+            try:
+                wf, wf_name = self._load(c["pipe_id"])
+            except Exception as e:
+                return f"**Editor {label}:** Workflow konnte nicht geladen werden — {e}"
+            h = self._analyze(wf)
+            for nid in h.get("internal", []):
+                wf.pop(nid, None)
+            if h.get("audio") or not h.get("image"):
+                return (
+                    f"**Editor {label}** (Workflow {wf_name}) hat keinen Bildeingang "
+                    "und kann kein Foto bearbeiten. Es wurde nichts gestartet."
+                )
+            if not h.get("outputs"):
+                return self._no_output_text(wf_name)
+            if not h.get("prompt"):
+                return self._no_prompt_node_text(wf_name)
+            defaults = self._load_defaults(user_id, c["pipe_id"])
+            listers = self._listers(h, wf)
+            e_flags = self._merge_defaults(
+                dict(msg_flags), defaults, COMMAND_FLAGS | set(listers)
+            )
+            notes: list[str] = []
+            self._apply_negative(wf, h, e_flags, notes)
+            file_markers = self._apply_static(wf, h, e_flags, user_valves, notes)
+            unknown = [
+                k
+                for k in e_flags
+                if k not in self._known_flags(h) or k in listers or k in COMMAND_FLAGS
+            ]
+            if unknown:
+                notes.append(
+                    "ignoriert: " + ", ".join("--" + u for u in unknown)
+                )
+            note = self._defaults_note(defaults, msg_flags, user_valves)
+            if note:
+                notes.append(note)
+            seed = user_valves.seed
+            if "seed" in e_flags and str(e_flags["seed"]).lstrip("-").isdigit():
+                seed = int(e_flags["seed"])
+            editors.append(
+                {
+                    "label": label,
+                    "kind": c["kind"],
+                    "wf_name": wf_name,
+                    "wf": wf,
+                    "h": h,
+                    "flags": e_flags,
+                    "system": c["system"],
+                    "notes": notes,
+                    "file_markers": file_markers,
+                    "seed_fixed": seed,
+                    "auto_ar": "ar" not in e_flags
+                    and self._auto_ar_on(e_flags, user_valves),
+                    "fails": 0,
+                }
+            )
+
+        base = self.valves.comfy_url.rstrip("/")
+        try:
+            timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for ed in editors:
+                    flags_e = ed["flags"]
+                    if "ar" not in flags_e and user_valves.aspect_ratio:
+                        flags_e["ar"] = user_valves.aspect_ratio
+                    flags_e, _ar, err = await self._prepare_in_session(
+                        session,
+                        base,
+                        ed["wf"],
+                        ed["h"],
+                        flags_e,
+                        user_valves,
+                        images,
+                        ed["notes"],
+                        ed["file_markers"],
+                        ed["wf_name"],
+                        __event_emitter__,
+                        handle_ar=False,
+                        upload=False,
+                    )
+                    if err:
+                        return f"**Editor {ed['label']}:** {err}"
+                    ed["fallback_ar"] = flags_e.pop("ar", "") if ed["auto_ar"] else ""
+                    ed["fixed_ar"] = "" if ed["auto_ar"] else flags_e.get("ar", "")
+                    ed["flags"] = flags_e
+                    ed["megapixels"] = self._megapixels(flags_e, user_valves)
+
+                total = len(images)
+                items = []
+                last_err = None
+                for i, (raw_img, fname) in enumerate(images, start=1):
+                    await self._emit(
+                        __event_emitter__, f"Bild {i}/{total} wird hochgeladen ..."
+                    )
+                    item = {"ref": None, "error": None, "raw": raw_img, "ratios": {}}
+                    ref, up_err = await self._upload_image(session, base, raw_img, fname)
+                    if up_err:
+                        last_err = up_err
+                        item["error"] = f"Upload zu ComfyUI fehlgeschlagen ({up_err})"
+                        items.append(item)
+                        continue
+                    item["ref"] = ref
+                    # Format from the image: depends only on how the
+                    # workflow sets its size, so it is worked out once per kind
+                    by_kind: dict = {}
+                    for k, ed in enumerate(editors):
+                        if not ed["auto_ar"]:
+                            item["ratios"][k] = (ed["fixed_ar"], "", [])
+                            continue
+                        h = ed["h"]
+                        kind = (
+                            "res"
+                            if h.get("resolution")
+                            else "dim"
+                            if h.get("dimension_nodes")
+                            else "none"
+                        )
+                        if kind not in by_kind:
+                            notes_k: list[str] = []
+                            value, label = await self._ar_from_image(
+                                session, base, h, raw_img, notes_k
+                            )
+                            by_kind[kind] = (value, label, notes_k)
+                        value, label, notes_k = by_kind[kind]
+                        item["ratios"][k] = (
+                            value or ed["fallback_ar"],
+                            label if value else "",
+                            notes_k,
+                        )
+                    items.append(item)
+                if not any(it["ref"] for it in items):
+                    return (
+                        f"Keines der {total} Bilder konnte an ComfyUI übergeben "
+                        f"werden: {last_err}"
+                    )
+        except asyncio.TimeoutError:
+            return "Zeitüberschreitung bei der Verbindung zu ComfyUI."
+        except aiohttp.ClientError as e:
+            return f"Verbindung zu ComfyUI fehlgeschlagen: {e}"
+
+        originals = await self._originals(
+            __metadata__ or {}, images, user_id, user_valves, used
+        )
+        for k, item in enumerate(items):
+            item["original"] = originals[k] if k < len(originals) else ""
+
+        return self._editserie_render(
+            {
+                "emitter": __event_emitter__,
+                "user_id": user_id,
+                "user_valves": user_valves,
+                "editors": editors,
+                "items": items,
+                "prompt": prompt,
+                "msg_flags": msg_flags,
+                "used": used,
+                "slot_tag": str(
+                    (__metadata__ or {}).get("chat_id")
+                    or f"comfy-{random.randint(10000, 99999)}"
+                ),
+            }
+        )
+
+    async def _editserie_render(self, r: dict):
+        """The rendering generator of an edit series: ONE GPU slot, the
+        typed text translated once, then image 1 through every editor,
+        image 2 and so on. Per image a table "Editor | Original |
+        Ergebnis", streamed row by row. An editor that failed
+        EDIT_SERIES_SKIP_AFTER times is skipped from then on; after
+        SERIES_FAIL_STREAK failures in a row the series ends."""
+        emitter = r["emitter"]
+        editors = r["editors"]
+        items = r["items"]
+        user_valves = r["user_valves"]
+        n_img = len(items)
+        n_ed = len(editors)
+        jobs = n_img * n_ed
+        base = self.valves.comfy_url.rstrip("/")
+        used = list(r["used"])
+        side = getattr(user_valves, "compare_side_by_side", True)
+        started = time.monotonic()
+        slot_id = None
+        hb_task = None
+        state = {"lost": False}
+        ok_count = 0
+        image_count = 0
+        done_jobs = 0
+        failed: list[str] = []
+        details: list[str] = []
+        skipped = 0
+        streak = 0
+        end_reason = None
+        cancelled = False
+        abort_note = None
+        slider: dict = {"cols": self._slider_columns(user_valves)}
+        slider_size = self._slider_settings(user_valves)
+        try:
+            if self.valves.use_alpaka_proxy:
+                slot_id, slot_err = await self._acquire_slot(
+                    emitter,
+                    f"Editserie ({jobs} Aufträge)",
+                    r["slot_tag"],
+                    status_label="Editserie",
+                )
+                if slot_err:
+                    end_reason = "kein GPU-Slot"
+                    yield self._slot_error_text(slot_err)
+                    return
+                hb_task = asyncio.create_task(self._heartbeat_loop(slot_id, state))
+
+            timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                # Only the typed text is translated (the system prompts are
+                # English already), once for all editors
+                typed = r["prompt"]
+                if typed:
+                    neg_h: dict = {}
+                    typed = await self._translate_step(
+                        session,
+                        typed,
+                        {k: v for k, v in r["msg_flags"].items() if k != "no"},
+                        {},
+                        neg_h,
+                        user_valves,
+                        slot_id,
+                        used,
+                        emitter,
+                    )
+                    used.append(f"Text: {typed}")
+                    do_translate = user_valves.translate
+                    if "translate" in r["msg_flags"]:
+                        do_translate = self._coerce(r["msg_flags"]["translate"], True)
+                    neg = str(r["msg_flags"].get("no") or "").strip()
+                    if neg and do_translate and self.valves.translate_model:
+                        neg_en, neg_err = await self._translate(session, neg, slot_id)
+                        if neg_en and not neg_err:
+                            for ed in editors:
+                                if ed["h"].get("negative") and ed["flags"].get("no") == neg:
+                                    self._set(ed["wf"], ed["h"]["negative"], neg_en)
+                for ed in editors:
+                    system = ed["system"].rstrip(" ,.")
+                    if system and typed:
+                        final = f"{system}, {typed}"
+                    else:
+                        final = system or typed
+                    ed_notes: list[str] = []
+                    triggers = self._active_triggers(ed["wf"], ed["h"], ed["flags"], ed_notes)
+                    if triggers:
+                        final = (final.rstrip(" ,.") + ", " if final else "") + ", ".join(
+                            triggers
+                        )
+                    if not final:
+                        ed_notes.append("leerer Prompt (weder Systemprompt noch Text)")
+                    ed["prompt"] = final
+                    ed["notes"] = ed["notes"] + ed_notes
+
+                for i, item in enumerate(items, start=1):
+                    if item["error"]:
+                        # upload failed: one failure for the whole image
+                        failed.append(f"Bild {i}")
+                        done_jobs += n_ed
+                        streak += 1
+                        yield f"**Bild {i}/{n_img}** · fehlgeschlagen – {item['error']}\n\n"
+                        if streak >= SERIES_FAIL_STREAK:
+                            end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
+                            break
+                        continue
+                    head = f"**Bild {i}/{n_img}**\n\n"
+                    original = item.get("original", "")
+                    if side:
+                        if original:
+                            head += "| Editor | Original | Ergebnis |\n|---|---|---|\n"
+                        else:
+                            head += "| Editor | Ergebnis |\n|---|---|\n"
+                    elif original:
+                        head += "*Original*\n\n" + original + "\n\n"
+                    yield head
+                    info_lines: list[str] = []
+                    for k, ed in enumerate(editors):
+                        name = self._cell(ed["label"])
+                        if ed["fails"] >= EDIT_SERIES_SKIP_AFTER:
+                            skipped += 1
+                            done_jobs += 1
+                            text = f"übersprungen ({ed['fails']}× fehlgeschlagen)"
+                            if side:
+                                cells = f"| {original} | {text} |" if original else f"| {text} |"
+                                yield f"| {name} {cells}\n"
+                            else:
+                                yield f"*{name}* · {text}\n\n"
+                            continue
+                        else:
+                            wf_k = copy.deepcopy(ed["wf"])
+                            h = ed["h"]
+                            self._set(wf_k, h["prompt"], ed["prompt"])
+                            self._set(wf_k, h["image"], item["ref"])
+                            seed = (
+                                ed["seed_fixed"]
+                                if ed["seed_fixed"] >= 0
+                                else random.randint(0, 2**53)
+                            )
+                            has_seed = self._set(wf_k, h.get("seed"), seed)
+                            ratio, ar_label, ar_notes = item["ratios"].get(k, ("", "", []))
+                            res_notes: list[str] = []
+                            self._apply_resolution(
+                                wf_k, h, ratio, ed["megapixels"], ar_label, res_notes
+                            )
+                            label = f"Bild {i}/{n_img} · {ed['label']} ({k + 1}/{n_ed})"
+                            res = await self._render_job(
+                                session,
+                                base,
+                                wf_k,
+                                h,
+                                label,
+                                emitter,
+                                r["user_id"],
+                                fetch_status=f"{label} wird abgeholt ...",
+                            )
+                        done_jobs += 1
+                        if res["kind"] == "ok":
+                            ok_count += 1
+                            image_count += len(res["blocks"])
+                            streak = 0
+                            if side and all("\n" not in b for b in res["blocks"]):
+                                rows = ""
+                                for b in res["blocks"] or ["(kein Bild)"]:
+                                    cells = f"| {original} | {b} |" if original else f"| {b} |"
+                                    rows += f"| {name} {cells}\n"
+                                yield rows
+                            else:
+                                yield f"*{name}*\n\n" + "\n\n".join(res["blocks"]) + "\n\n"
+                            await self._slider_add(
+                                slider,
+                                emitter,
+                                slider_size,
+                                f"Bild {i}/{n_img} · {ed['label']}",
+                                item.get("raw"),
+                                res.get("images_raw") or [],
+                            )
+                            if res["refined"]:
+                                info_lines.append(
+                                    f"{ed['label']} – verwendeter Prompt: {res['refined']}"
+                                )
+                            if user_valves.show_prompt:
+                                line = [ed["label"]]
+                                if has_seed:
+                                    line.append(f"Seed {seed}")
+                                line += res_notes + ar_notes + res["notes"]
+                                info_lines.append(" · ".join(line))
+                            continue
+
+                        failed.append(f"Bild {i} · {ed['label']}")
+                        ed["fails"] += 1
+                        streak += 1
+                        text = f"fehlgeschlagen – {self._cell(res['short'])}"
+                        if side:
+                            cells = f"| {original} | {text} |" if original else f"| {text} |"
+                            yield f"| {name} {cells}\n"
+                        else:
+                            yield f"*{name}* · {text}\n\n"
+                        if res.get("detail"):
+                            details.append(
+                                f"Bild {i} · {ed['label']}:\n```\n{res['detail']}\n```"
+                            )
+                        if res["kind"] == "conn":
+                            end_reason = "ComfyUI nicht erreichbar"
+                            break
+                        if streak >= SERIES_FAIL_STREAK:
+                            end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
+                            break
+                    tail = "\n"
+                    if info_lines:
+                        tail += "\n" + "\n\n".join(f"*{t}*" for t in info_lines) + "\n"
+                    yield tail + "\n"
+                    if end_reason:
+                        break
+
+            elapsed = _duration(time.monotonic() - started)
+            done_text = (
+                f"{ok_count} von {jobs} Aufträgen ({n_img} "
+                f"{'Bild' if n_img == 1 else 'Bilder'} × {n_ed} "
+                f"{'Editor' if n_ed == 1 else 'Editoren'})"
+            )
+            if image_count != ok_count:
+                done_text += f", {image_count} Ergebnisbilder"
+            if end_reason:
+                summary = (
+                    f"**Abgebrochen** nach Auftrag {done_jobs}/{jobs} – {end_reason} · "
+                    f"{done_text} · {elapsed}"
+                )
+            else:
+                summary = f"**Fertig:** {done_text}"
+                if failed:
+                    summary += f" · {len(failed)} fehlgeschlagen ({', '.join(failed)})"
+                if skipped:
+                    summary += f" · {skipped} übersprungen"
+                summary += f" · {elapsed}"
+            if slider.get("note"):
+                used.append(slider["note"])
+            if state.get("lost"):
+                used.append(
+                    "Hinweis: die GPU-Slot-Lease war zwischenzeitlich verfallen "
+                    "(Alpaka neu gestartet?) — die Aufträge liefen trotzdem weiter"
+                )
+            out = "---\n\n" + summary
+            if details:
+                out += "\n\n**Fehlerdetails**\n\n" + "\n\n".join(details)
+            if user_valves.show_prompt:
+                for ed in editors:
+                    if ed["kind"] == "Workflow" and ed["label"] == ed["wf_name"]:
+                        parts = [f"{ed['label']} (Workflow)"]
+                    elif ed["kind"] == "Workflow":
+                        parts = [f"{ed['label']} (Workflow {ed['wf_name']})"]
+                    else:
+                        parts = [f"{ed['label']} ({ed['kind']}, Workflow {ed['wf_name']})"]
+                    if ed["system"]:
+                        parts.append("Systemprompt vorangestellt")
+                    parts += ed["notes"]
+                    parts.append(f"Prompt: {ed.get('prompt', '')}")
+                    used.append(" · ".join(parts))
+                if used:
+                    out += "\n\n" + "\n\n".join(f"*{u}*" for u in used)
+            yield out
+        except asyncio.CancelledError as e:
+            cancelled = True
+            abort_note = getattr(e, "comfy_note", None)
+            raise
+        except GeneratorExit:
+            cancelled = True
+            raise
+        finally:
+            if hb_task is not None:
+                hb_task.cancel()
+            if slot_id:
+                await asyncio.shield(self._release_slot(slot_id))
+            if cancelled:
+                text = f"Abgebrochen nach Auftrag {done_jobs}/{jobs}"
+                if abort_note:
+                    text += f" — {abort_note}"
+            elif end_reason:
+                text = f"Abgebrochen nach Auftrag {done_jobs}/{jobs} — {end_reason}"
+            else:
+                text = (
+                    f"Fertig: {ok_count}/{jobs} Aufträge in "
                     f"{_duration(time.monotonic() - started)}"
                 )
             await self._emit(emitter, text, done=True)
