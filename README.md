@@ -64,8 +64,8 @@ Optionally the pipe shares the GPU with chat models through the
 - **Optional prompt translation** via a local Ollama model, with quoted text
   protected from translation (useful for lettering in the image).
 - **Image series.** `brief --serie 10` lets a local LLM write ten English
-  image prompts as an editable list in the chat; `--los` renders them one
-  after another, each image appearing as soon as it is done. For image
+  image prompts as an editable list in the chat; `--los` renders them in
+  that order, each image appearing as soon as it is done. For image
   workflows the LLM sees the input photo. Optionally driven by spoken
   commands at the end of a dictation ("… Serie zehn Bilder Querformat
   sofort starten"). See [Image series](#image-series).
@@ -74,8 +74,8 @@ Optionally the pipe shares the GPU with chat models through the
   prompt required.
 - **Several images at once.** Attach up to `max_images` (default 8) images
   to one message: each is processed with the same prompt and flags, one
-  ComfyUI job after another, and every result appears as soon as it is
-  done. Each image gets its own format (unless `--ar` is set); a fixed seed
+  ComfyUI job per image, and the results appear in the order of the
+  images, each as soon as it is done. Each image gets its own format (unless `--ar` is set); a fixed seed
   applies to all, otherwise each gets a new one. A failed image is reported
   and the next one follows; three failures in a row end the request. More
   images than allowed are refused as a whole. The workflows need no change.
@@ -89,7 +89,7 @@ Optionally the pipe shares the GPU with chat models through the
   the file name can be used in the list.
   The model the message goes to does not matter. Image 1 goes through
   every editor, then image 2 …; per image a table `Editor | Original |
-  Ergebnis`, streamed as each job finishes, one GPU slot for all. Typed
+  Ergebnis`, streamed as each job finishes, the GPU slot held for all. Typed
   text is appended to every system prompt and translated once; typed flags
   apply to every editor, saved defaults come from each editor's workflow.
   Unknown or ambiguous entries stop everything before the first job; an
@@ -102,7 +102,12 @@ Optionally the pipe shares the GPU with chat models through the
   WebUI already stored on upload, so nothing is copied; only when no file id
   fits (e.g. a temporary chat) the original is stored once per request.
   By default original and result stand side by side in a table, one row
-  per result image (`compare_side_by_side`, off = stacked).
+  per result image (`compare_side_by_side`, off = stacked). Both are
+  shown equally wide, whatever their pixel sizes: Open WebUI would share
+  the table width in proportion to the pixel width of the images, so the
+  pipe puts an invisible spacer image (transparent, inline, no file) into
+  the cells; an image narrower than its column keeps its own size. In the
+  `--editserie` table the editor name stands at the top of its row.
 - **Before/after slider.** Below the answer every result with an original
   gets a slider: drag the dividing line (mouse, finger, arrow keys), switch
   it between vertical and horizontal, full screen button. It is an Open
@@ -133,8 +138,19 @@ Optionally the pipe shares the GPU with chat models through the
   timeout, stop) and kept alive by a heartbeat; the slot holder's own
   translation requests are let through immediately. Uploads and option
   queries run before the slot is taken, and waiting for the slot does not
-  count against `timeout_seconds`. An image series holds one slot for all
+  count against `timeout_seconds`. An image series holds its slot for all
   of its images; writing the prompt list needs no slot.
+- **Several ComfyUI instances, series in parallel (optional).** If Alpaka
+  (v5.5+) knows more than one ComfyUI instance – typically one per graphics
+  card – it hands out one image slot per instance and tells the pipe where
+  to render. A single image renders on the assigned instance. Everything
+  that consists of several jobs – `--serie`/`--los`, `--editserie`, several
+  input images – takes one slot per reachable instance and spreads its jobs
+  over them: whichever card is free takes the next open job, so the faster
+  card renders more, and the output stays in the usual order. Status line
+  and info line name the card. A job that fails on one instance is tried
+  once more on another. See
+  [Several ComfyUI instances](#several-comfyui-instances).
 - **Jobs are withdrawn, not orphaned.** The stop button, the compute cap
   (`timeout_seconds`) and a lost connection while waiting for the result all
   withdraw the job from ComfyUI before the GPU slot is released: pending jobs
@@ -248,13 +264,13 @@ question gets answered.
 Restricted to the Open WebUI role `admin` and listed in `--help` /
 `--anleitung` for admins only. They run inside the pipe – no GPU slot, no
 translation, no ComfyUI job – need only `proxy_url` (or `comfy_url` for
-`--unload-comfy`) and work with `use_alpaka_proxy` off.
+`--unload-comfy` without Alpaka) and work with `use_alpaka_proxy` off.
 
 | Command | Effect |
 |---|---|
 | `--kill-ollama-tasks` | Abort all running Ollama requests via Alpaka |
 | `--unload-ollama [name]` | Unload Ollama models via Alpaka (`keep_alive` 0); without a name all of them, a name fragment selects one |
-| `--unload-comfy` | ComfyUI's `/free`: unload models, clear the execution cache |
+| `--unload-comfy` | ComfyUI's `/free`: unload models, clear the execution cache – on every instance Alpaka (v5.5+) knows, plus the one from `comfy_url`; an instance that is not running is reported |
 | `--handover` | Show the state of Alpaka's clean handover |
 | `--handover on\|off\|custom` | Set the clean-handover mode |
 | `--handover-comfy 0/1` | Free ComfyUI's VRAM before chat jobs (switches the mode to `custom`) |
@@ -374,19 +390,32 @@ A cat in the four seasons, photo style --serie 10
    numbers. `--serie N --nowait` (or `--serie N --los`) writes the list and
    renders right away; a later `--los 4` re-renders a single entry.
 
-**Rendering.** One GPU slot for the whole series. Each image appears as soon
-as it is done, with its prompt and the format above it
+**Rendering.** The GPU slot is held for the whole series (with several
+ComfyUI instances at Alpaka: one slot per instance, the images spread over
+them, see [Several ComfyUI instances](#several-comfyui-instances)). Each
+image appears as soon as it is done, with its prompt and the format above it
 (`**Nr. 3** · Format 16:9 (LLM) · Bild 2/3`). A failed image is reported and
 the series continues; three failures in a row or ComfyUI being unreachable
 end it. The stop button ends the series and withdraws the running job;
 finished images stay.
 
 **The list request** runs without a GPU slot as a normal request through
-Alpaka, asks for JSON with a schema (`format`), falls back like the
-translation for models with or without thinking, and has no read timeout
-(it may wait in Alpaka's queue; the stop button cancels it). A cut-off
-answer (`done_reason` "length" or incomplete JSON) is reported – lower the
-count or the length, or raise `series_num_ctx`.
+Alpaka, asks for JSON with a schema (`format`) with thinking switched off,
+and has no read timeout (it may wait in Alpaka's queue; the stop button
+cancels it). A cut-off answer (`done_reason` "length" or incomplete JSON)
+is reported – lower the count or the length, or raise `series_num_ctx`.
+
+**When an attempt fails** (list request and translation alike): a request
+that failed – for example because Ollama's runner crashed while loading the
+model – is repeated once, unchanged, so thinking stays off. The reason is
+shown: for the list under "Hinweise" (`ein Anlauf an das Prompt-Modell ist
+gescheitert (…) und wurde wiederholt`), for the translation in the info
+line; the status line says `Serie (2. Anlauf): …` meanwhile. The think
+switch is only left out if Ollama says the model has none ("does not
+support thinking"). An answer that arrived but cannot be used (empty, no
+valid JSON) is asked for again with the instruction inside the prompt
+instead of the system role. A second failure ends the request with
+Ollama's own message.
 
 **Length.** `--words N` or the user valve `series_words` (default 60,
 `0` = no target, at most 500) sets the approximate length per prompt in
@@ -476,7 +505,7 @@ becomes the brief "Eine Katze läuft über eine Straße" with
 
 | Valve | Default | Meaning |
 |---|---|---|
-| `comfy_url` | `http://host.docker.internal:8189` | ComfyUI base URL |
+| `comfy_url` | `http://host.docker.internal:8189` | ComfyUI base URL. With several instances at Alpaka: the instance for uploads and option lists; rendering happens where Alpaka assigns the slot |
 | `timeout_seconds` | `900` | Compute cap from submission; on expiry the job is withdrawn from ComfyUI. `0` = no cap. Waiting for the GPU slot does not count; fixed transport timeouts (connect 10 s, read 120 s) detect dead connections |
 | `max_batch` | `8` | Upper limit for `--batch` |
 | `max_batch_audio` | `4` | Upper limit for `--batch` in audio workflows |
@@ -487,6 +516,8 @@ becomes the brief "Eine Katze läuft über eine Straße" with
 | `ollama_url` | `http://host.docker.internal:11435` | Base URL for translation – Alpaka by default; without Alpaka Ollama directly (usually port 11434) |
 | `proxy_url` | `http://host.docker.internal:11435` | Alpaka base URL (slot and admin endpoints) |
 | `use_alpaka_proxy` | on | Take a GPU slot before every image job; if Alpaka is unreachable while on, the job fails with a clear message instead of rendering ungated |
+| `parallel_series` | on | Spread series (`--serie`/`--los`, `--editserie`, several input images) over all reachable ComfyUI instances Alpaka (v5.5+) knows. Off = a series uses one instance, the other stays free for further image jobs |
+| `instance_file_suffix` | empty | Addition to the output file names per ComfyUI instance where Alpaka knows several: `Name=addition`, separated by commas or line breaks (`RTX 5070 Ti=a, RTX 5060 Ti=b` gives `ComfyUI_a_00012_.png`). Empty = the instance name in lower case (`ComfyUI_rtx-5070-ti_00012_.png`). Letters, digits and hyphens; a leading digit gets an `i` in front; the same addition for two instances is ignored |
 | `translate_model` | empty | Ollama model for translation; empty = no translation |
 | `translate_keep_alive` | `5m` | How long the translation model stays loaded |
 | `translate_system` | built-in | System instruction for the translation (a glossary fits in here) |
@@ -520,6 +551,86 @@ sliders with the answer, default on / 1024 px / 2 columns),
 Precedence for the aspect ratio, first match wins: `--ar` in the message or
 saved defaults, then the attached image (if `auto_ar` is on), then the
 `aspect_ratio` user valve, then the workflow file.
+
+## Several ComfyUI instances
+
+Needs Alpaka v5.5+ with its instances listed in Alpaka's `.env`
+(`ALPAKA_COMFY_<n>_NAME`, `_URL`, `_CLIENT_URL`; the client URL is the
+address the pipe can reach, e.g. `http://host.docker.internal:8190` from
+inside Docker). Nothing has to be set in the pipe; `comfy_url` keeps
+pointing at one of the instances.
+
+- **Single image, `--batch`, audio:** one job on the instance Alpaka
+  assigns – the first free one in the order of Alpaka's list. `--batch`
+  is never split.
+- **Series:** `--serie`/`--los`, `--editserie` and several input images ask
+  for one slot per reachable instance. The first slot is waited for with
+  the usual position display; the others join whenever Alpaka grants them
+  – at once, later (somebody else is still rendering there), or never
+  (then the series runs on one instance as before). Each instance takes
+  the next open job when it is free; near the end a free instance leaves
+  the last job(s) to the other one if that one will have them ready
+  sooner. Results are shown in job order, each as soon as it and all
+  before it are done. The closing line says who rendered how many
+  (`5× RTX 5070 Ti, 3× RTX 5060 Ti`).
+- **Before the slot:** uploads, option lists and format checks go to the
+  instance from `comfy_url`; if Alpaka reports that one as down and
+  another one answers, to that one. This assumes the instances share
+  their input folder (true for duplicated Comfy Desktop instances with
+  shared folders). If they do not, a job with an input image fails on the
+  other instance and is repeated on the first one.
+- **Failures:** a job that failed on one instance is tried once more on
+  another. An instance that cannot be reached leaves the series at once;
+  one on which two jobs failed that went through elsewhere is left out
+  for the rest (a line under the result says so). The compute cap and a
+  failed upload are not repeated. While a job is in trouble, no later
+  job is started, so the rules "three failures in a row end the series"
+  and "an editor is skipped after two failures" work as with one
+  instance.
+- **An instance that starts later** is taken in while the series runs:
+  right before every new image job the pipe asks Alpaka once which
+  instances answer (only while the series uses fewer instances than
+  Alpaka knows and a further job is open; the job does not wait for the
+  answer). The new instance takes the next open job, and a line under
+  the result says that it joined. An instance that comes up right after
+  a job has started is noticed with the next job. An instance that
+  dropped out may come back the same way; after a second loss in the
+  same series it stays out, and one that was left out because of its
+  failures stays out.
+- **File names:** ComfyUI numbers its output files by looking into the
+  output folder (highest number with the same prefix plus one) and
+  writes without a lock. Instances that share their output folder can
+  therefore take the same number at almost the same moment and write
+  the same file – the pipe then fetched a half-written image or the
+  image of the other instance. So the pipe appends an addition to the
+  `filename_prefix` of every save node right before a job goes to its
+  instance: `ComfyUI_rtx-5070-ti_00012_.png` (the instance name in
+  lower case), or your own additions from the admin valve
+  `instance_file_suffix` (`RTX 5070 Ti=a, RTX 5060 Ti=b`). A job that is
+  repeated on another instance gets that one's addition. Not covered: a
+  prefix that is fed from another node, save nodes without a
+  `filename_prefix` field, and jobs started directly in the ComfyUI
+  windows of both instances.
+- **Other image jobs** wait while a series holds all slots – as they
+  already did with one instance. Switch `parallel_series` off if single
+  images should get through next to a running series.
+- **Waiting behind a series:** the pipe reports the size and progress of
+  a series to Alpaka (v5.6+). Whoever waits behind it is told how many
+  images are still to come, the ones rendering right now included – a
+  chat request through the Ollama-Status filter (v0.15.0+)
+  (`Warteschlange: vor deiner Anfrage läuft noch eine Bildserie (noch 4
+  von 10 Bildern) ...`), an image job in its own status line (`… wartet
+  auf freie GPU hinter einer Bildserie (noch 4 von 10 Bildern) …`). With
+  Alpaka v5.5 the series is named without the numbers.
+- **No instance reachable:** Alpaka answers the slot request with HTTP
+  503; the chat shows which instances were tried.
+- **One instance, an older Alpaka, or no Alpaka:** everything uses
+  `comfy_url` and runs one job after another, exactly as before; card
+  names are not shown and file names are not changed.
+
+A simulation of all this lives in `tests/` (`run_pipe_tests.py`: two
+simulated ComfyUI instances, a simulated Ollama and the real Alpaka
+proxy, v5.6 or newer; see the docstring for how to run it).
 
 ## Storage locations
 

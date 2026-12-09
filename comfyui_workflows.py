@@ -1,9 +1,9 @@
 """
 title: OI-ComfyUI-Workflows
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.19.1
+version: 0.20.0
 license: MIT
-description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, edit series (--editserie: every image through a list of editor models), audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+).
+description: Exposes every API-format ComfyUI workflow in a directory as its own model - prompt flags (--ar, --no, --steps ...), several input images per request for image workflows, edit series (--editserie: every image through a list of editor models), audio workflows (ACE-Step: tags, lyrics, music flags, player in the chat), image series from an LLM-written prompt list (--serie, --los; the LLM sees the input image of image workflows; optional spoken commands at the end of a dictation), optional prompt translation via Ollama, GPU sharing via the Alpaka Ollama Log Proxy (slot v5.3+, --handover v5.4+; several ComfyUI instances with series rendered in parallel v5.5+).
 requirements: aiohttp
 
 Written with AI assistance (Claude by Anthropic); reviewed and maintained
@@ -691,6 +691,171 @@ v0.19.1
   system prompt and display name). The display name can be used in
   edit_series_models as well as the file name. Settings that are
   switched off are not used.
+
+v0.20.0
+- Several ComfyUI instances (Alpaka v5.5+, one image slot per
+  instance). The pipe asks for its slot with "multi": true and renders
+  on the instance Alpaka names in the answer (comfy_url, instance)
+  instead of always on the one from the comfy_url valve. With one
+  instance, an older Alpaka or use_alpaka_proxy off everything stays
+  with the valve, as before.
+- Series render in parallel. --serie/--los, --editserie and several
+  input images ask for one slot per reachable instance (_SlotPool, one
+  worker per slot). Every instance takes the next open job as soon as
+  it is free, so the faster card renders more of them; at the end a
+  free card leaves the last job(s) to the other one if that one will
+  have them ready sooner (average job time of each card in this
+  series). The output keeps the job order: a result that is ready
+  early waits until the ones before it are shown. The first slot is waited for with the usual
+  position display, the others join silently whenever Alpaka grants
+  them (at once, later, or never - then the series runs on one
+  instance exactly as before). --batch stays ONE job on one instance
+  (seed behaviour), single images and audio are single jobs as before.
+- Robustness in a series with several instances: a job that failed on
+  one instance is tried once more on another one (message "zuerst auf
+  ... gescheitert, dann auf ... wiederholt"). An instance that cannot
+  be reached leaves the series at once, its job is repeated elsewhere;
+  an instance on which POOL_BLAME_LIMIT (2) jobs failed that went
+  through elsewhere is left out for the rest (covers instances whose
+  custom nodes or models differ). Not repeated: the compute cap and a
+  failed upload. The failure rules are unchanged (3 failures in a row
+  end a series, an editor is skipped after 2 failures): while a job is
+  in trouble - waiting for its second try, or failed for good and not
+  yet shown - no later job is started. At most the one job the other
+  instance had already taken runs past the point where a series ends;
+  it is withdrawn, or its result is dropped.
+- Notes about an instance that dropped out of a series are shown under
+  the closing line even without the show_prompt user valve.
+- Stop button in the very moment a job is handed to ComfyUI: the
+  submission now runs shielded, its answer is awaited briefly and the
+  job is withdrawn like any other. Before, such a job stayed in
+  ComfyUI's queue and rendered on without a GPU slot (all paths,
+  also with a single instance).
+- New admin valve parallel_series (default on). Off: a series uses one
+  slot only and the other instance stays free for further image jobs.
+  On: while a series holds all slots, other image jobs wait until it is
+  finished (before, they waited for the single slot just the same).
+- Before the slot: uploads, option lists (model names, formats) and
+  the vision check go to the instance from the comfy_url valve; if
+  Alpaka reports that one as offline and another one answers (GET
+  /proxy/comfy), to that one. Assumption: the instances share their
+  input folder, so an image uploaded through one can be rendered on the
+  other (true for Comfy Desktop duplicates with the shared folders; if
+  not, the job fails there and is repeated on the first instance).
+- Status line and info line name the card where Alpaka knows more than
+  one instance: "... rechnet auf RTX 5070 Ti ... (12 s)", "Fertig in
+  26 s · RTX 5070 Ti", "gerechnet auf RTX 5060 Ti"; the closing line of
+  a series says who rendered how many ("5× RTX 5070 Ti, 3× RTX 5060
+  Ti"). While two jobs render, the status line shows both, separated
+  by " · ".
+- --unload-comfy frees every instance Alpaka knows (plus the valve's
+  one if it is not among them) and reports each of them.
+- No instance reachable: Alpaka answers the slot request with HTTP 503;
+  the chat shows "Keine ComfyUI-Instanz erreichbar" with the names.
+- Queue text of the series list request: now a copy of the
+  Ollama-Status filter v0.15.0 (image jobs as their own group, several
+  running image jobs counted, loading hint before the helper-task
+  text).
+- Waiting behind a series. A series keeps its slots until its last
+  image, so "noch 2 laufende Bildaufträge" said little to whoever
+  waits behind it. The pipe now reports the size and the progress of
+  a series to Alpaka (v5.6+): jobs_total / jobs_done with the slot
+  request, with every heartbeat and right after every finished job.
+  The wait texts (filter v0.15.0 and its copy here) count the slots of
+  one series as one unit and say how many images are still to come:
+  "Warteschlange: vor deiner Anfrage läuft noch eine Bildserie (noch 4
+  von 10 Bildern) ...". An image job that waits for a card behind a
+  series says so as well: "... wartet auf freie GPU hinter einer
+  Bildserie (noch 4 von 10 Bildern) — Position 1 in der Warteschlange
+  ...". With Alpaka v5.5 the series is named without the numbers.
+- Comparison tables, two fixes for how Open WebUI lays them out
+  (checked with the table markup and the style sheets of Open WebUI
+  v0.12.5 in Firefox 161 and Chrome 158):
+  - Edit series table: the editor name stands at the top of its row.
+    Open WebUI lines the cells of a table row up on their first text
+    line, and a cell that holds only an image has that line at the
+    image's lower edge. The name therefore sat next to the bottom of
+    the images, its wrapped lines hung out of the row, and Firefox
+    (which does not grow the row for them) put a vertical scrollbar on
+    every table. A zero-width space in front of the images (CELL_TOP)
+    gives each image cell a first text line at its top.
+  - Original and result are equally wide in every side-by-side table
+    (single image, several images, series, edit series). The table
+    width was shared in proportion to the pixel width of the images,
+    so an original with fewer pixels than the result was shown
+    smaller. A transparent spacer image behind each cell content
+    (CELL_SPACER, 8192 x 1 pixels, inline) makes both columns ask for
+    the same width. An image narrower than its column is still shown
+    in its own size. The editor column of the edit series table gets
+    narrower by this (the name wraps at every hyphen or space), and
+    each row about 16 px higher.
+- Prompt list of a series and translation: a failed attempt no longer
+  switches thinking on. Both requests send "think": false; until now
+  ANY failure of the first attempt led on to an attempt without the
+  think field, and Ollama then lets a model that can think do so. Seen
+  live: Ollama's runner crashed while loading (HTTP 500 after 38 s,
+  "CUDA error: shared object initialization failed" - a known problem
+  of Ollama on RTX 50 cards under Windows), the second attempt loaded
+  again and thought. Now (_LlmAttempts):
+  - a request that failed (HTTP error, error in the stream, broken
+    connection) is repeated once, unchanged, after a second; a second
+    failure ends it
+  - the think field is left out only if Ollama says the model has no
+    thinking ("... does not support thinking")
+  - an answer that arrived but cannot be used (empty, no valid JSON) is
+    asked for again with the instruction inside the prompt, thinking
+    still off; only the very last attempt goes without the think field
+  - the reason of a failed attempt is shown: for the list under
+    "Hinweise" ("ein Anlauf an das Prompt-Modell ist gescheitert (...)
+    und wurde wiederholt"), for the translation in the info line; while
+    the repeat runs the status line says "Serie (2. Anlauf): ..."
+  - error texts carry Ollama's own message (the "error" field of its
+    answer), cut in the middle instead of at the end, because the cause
+    of a crashed runner stands at the end. The translation used to
+    report only "HTTP 500".
+- File names per instance. ComfyUI's save nodes take the highest file
+  number with the same prefix in the output folder plus one and then
+  write the file, without a lock (checked in ComfyUI 0.47.2,
+  folder_paths.get_save_image_path). Instances that share their output
+  folder - duplicated Comfy Desktop installations do - can take the
+  same number when they save at almost the same moment. Both then write
+  the same file, and the pipe, which fetches its results by file name,
+  got a half-written image or the image of the other instance. Where
+  Alpaka knows more than one instance, the pipe now appends an addition
+  to every text field "filename_prefix" of the workflow right before
+  the job goes to its instance: "ComfyUI" becomes
+  "ComfyUI_rtx-5070-ti". A job that is repeated on another instance
+  gets that one's addition. New admin valve instance_file_suffix
+  ("RTX 5070 Ti=a, RTX 5060 Ti=b") for additions of one's own; without
+  an entry the instance name in lower case is used. Only letters,
+  digits and hyphens; an addition that starts with a digit gets an "i"
+  in front, because ComfyUI would read "ComfyUI_8189_00001_.png" as
+  file number 8189 of the prefix "ComfyUI". The same addition for two
+  instances is ignored for both. With one instance, an older Alpaka or
+  without Alpaka the file names stay as they were. Not covered: a
+  prefix that comes from another node (a link), save nodes that build
+  their file name without a "filename_prefix" field, and jobs started
+  directly in the ComfyUI windows of both instances.
+- An instance that starts while a series runs is taken in. A series
+  asked for its slots once, at its start, one per instance that
+  answered then; an instance started afterwards stayed unused until the
+  series was over. Now the pool looks again right before every new
+  image job (GET /proxy/comfy - Alpaka probes on that request, nothing
+  is polled in between), in the background, and only while the series
+  uses fewer instances than Alpaka knows and a further job is open. If
+  another instance answers, a slot is asked for and the new worker
+  takes the next open job; the notes say "... kam während der Serie
+  dazu". Consequence of looking before a job: an instance that comes up
+  right after a job has started is noticed with the next one. An
+  instance that dropped out with a lost connection may come back the
+  same way ("... war zwischendurch nicht erreichbar und kam später
+  wieder dazu"); when it is lost a second time in the same series
+  (POOL_LOSS_LIMIT) it stays out ("... war erneut nicht erreichbar").
+  An instance that was left out because its failures went through
+  elsewhere stays out. A job never goes twice to the same instance,
+  and the closing line adds up what an instance rendered before and
+  after its return. A lost connection no longer counts towards
+  POOL_BLAME_LIMIT, it has its own count. Alpaka is unchanged.
 """
 
 import asyncio
@@ -760,10 +925,41 @@ SERIES_DEFAULT_COUNT = 10  # --serie without a number
 SERIES_WORDS_MAX = 500  # upper bound for --words / series_words
 SERIES_FAIL_STREAK = 3  # failed images in a row that end a series
 EDIT_SERIES_SKIP_AFTER = 2  # v0.19.0: failures after which an editor is skipped
+# v0.20.0: jobs of a series that failed on one ComfyUI instance and then
+# went through on another one, after which the first is left out
+POOL_BLAME_LIMIT = 2
+# v0.20.0: lost connections to one instance within a series after which it
+# is not taken in again (an instance that came up again may come back once)
+POOL_LOSS_LIMIT = 2
+# v0.20.0: start of the slot error text when Alpaka found no instance
+SLOT_ERR_NO_INSTANCE = "keine ComfyUI-Instanz erreichbar"
+# v0.20.0: put in front of an image in a table cell that stands next to a
+# text cell. Open WebUI lines the cells of a row up on their first text
+# line, and a cell that holds nothing but an image has that line at the
+# image's lower edge - the editor name of the edit series table sat down
+# there and its wrapped lines hung out of the row (Firefox does not grow
+# the row for them: a scrollbar on every table). The zero-width space
+# gives the image cell a first text line at its top, so the name stands
+# at the top of the row and wraps into it.
+CELL_TOP = "\u200b"
+# v0.20.0: put behind the content of every cell in the image columns of
+# a comparison table. Open WebUI shares the width of a table among its
+# columns in proportion to the pixel width of the images in them, so an
+# original with fewer pixels than the result was shown smaller than the
+# result. This transparent PNG (8192 x 1 pixels, 109 bytes, inline - no
+# file is stored) is wider than any image here, so both columns ask for
+# the same width and get the same share. Scaled down to the column it
+# is a fraction of a pixel high; with its margins it adds about 16 px
+# to the row. Short enough to be left alone by Open WebUI, which turns
+# inline images into files only above 1024 characters.
+CELL_SPACER = (
+    "![](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAIAAAAAABCAYAAAB2SyBgAAAANElEQVR42u3B"
+    "AQEAAACAkP6v7ggKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGiAAQABePuVsAAAAABJRU5ErkJggg==)"
+)
 
-# v0.16.1: queue texts of the Ollama-Status filter (v0.13.2), copied so
-# that the series list request shows the usual status line. Keep in sync
-# with the filter.
+# v0.16.1: queue texts of the Ollama-Status filter, copied so that the
+# series list request shows the usual status line. Keep in sync with the
+# filter (v0.20.0: copy of filter v0.15.0).
 ALPAKA_TAG_FIELD = "x_owui_tag"
 ALPAKA_TASK_LABELS = {
     "title_generation": "erzeugt gerade noch den Chat-Titel",
@@ -1437,6 +1633,18 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
+def _suffix_clean(text) -> str:
+    """An addition to a file name: letters, digits and hyphens only.
+    ComfyUI numbers its files by what stands between "<prefix>_" and the
+    next "_"; an addition that starts with a digit ("ComfyUI_8189_...")
+    would be read as that number by every job with the bare prefix and
+    push its counter up, so it gets a letter in front."""
+    out = re.sub(r"[^A-Za-z0-9]+", "-", str(text or "")).strip("-")
+    if out[:1].isdigit():
+        out = "i" + out
+    return out
+
+
 def _node_sort_key(node_id: str):
     """Sorts '30:3' before '49' and both before 'abc' - as close to graph order as possible."""
     parts = node_id.split(":")
@@ -1446,11 +1654,733 @@ def _node_sort_key(node_id: str):
         return (1, [node_id])
 
 
+def _ollama_error(body) -> str:
+    """The message of an error answer from Ollama ({"error": "..."}),
+    otherwise the text itself. One line, at most 1500 characters."""
+    text = str(body or "").strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict) and obj.get("error"):
+            text = str(obj["error"])
+    except Exception:
+        pass
+    return " ".join(text.split())[:1500]
+
+
+def _short_reason(text, limit: int = 200) -> str:
+    """One line for a note or an error message. Long texts are cut in the
+    MIDDLE: when Ollama's runner crashes, the cause stands at the very end,
+    after the exit status and Windows' explanation of it."""
+    text = " ".join(str(text or "").split()).replace("`", "'")
+    if len(text) <= limit:
+        return text
+    head = int(limit * 0.4)
+    tail = limit - head - 3
+    first, last = text[:head], text[-tail:]
+    if " " in first:  # cut between words
+        first = first.rsplit(" ", 1)[0]
+    if " " in last:
+        last = last.split(" ", 1)[1]
+    return first.rstrip() + " … " + last.lstrip()
+
+
+class _LlmAttempts:
+    """v0.20.0: order of attempts for the pipe's own requests to Ollama
+    (prompt list of a series, translation).
+
+    Both switch thinking off ("think": false). Before, ANY failure of
+    the first attempt led on to an attempt WITHOUT the think field, and
+    Ollama then lets a model that can think do so. Seen live: Ollama's
+    runner crashed while loading ("CUDA error: shared object
+    initialization failed", HTTP 500 after 38 s), the second attempt
+    loaded again, went through and thought - for a prompt list that is
+    meant to come without thinking. Now:
+
+    - A request that FAILED (HTTP error, error in the stream, broken
+      connection) is repeated once, unchanged, after a short pause; the
+      reason goes to the notes. A second failure ends the request.
+    - Ollama says the model has no thinking ("... does not support
+      thinking"): the think field is left out from then on. That is the
+      normal way for such a model on older Ollama versions - no note,
+      and it does not use up the repeat.
+    - An answer that arrived but is of NO USE (empty, no valid JSON):
+      next with the instruction inside the prompt instead of the system
+      role (templates without one), thinking still off. Only as the very
+      last resort without the think field, with a note.
+
+    At most four requests; normally one.
+    """
+
+    PAUSE = 1.0  # seconds before a failed request is repeated
+
+    def __init__(self, to: str, who: str):
+        # for the notes: "ein Anlauf <to> ist gescheitert", "<who> hat ..."
+        self.to = to  # "an das Prompt-Modell", "der Übersetzung"
+        self.who = who  # "das Prompt-Modell", "das Übersetzungsmodell"
+        self.inline = False  # instruction inside the prompt, no system role
+        self.think_off = True  # send "think": false
+        self.repeat_left = 1
+        self.round = 1  # counts repeats and changed requests, for the status line
+        self.notes: list = []
+        self.last_err: Optional[str] = None
+
+    def payload(self, base: dict, prompt: str, system: str) -> dict:
+        out = dict(base)
+        if self.inline:
+            out["prompt"] = f"{system}\n\n{prompt}"
+        else:
+            out["prompt"] = prompt
+            out["system"] = system
+        if self.think_off:
+            out["think"] = False
+        return out
+
+    def label(self, name: str) -> str:
+        """Start of the status line: "Serie", later "Serie (2. Anlauf)"."""
+        return name if self.round == 1 else f"{name} ({self.round}. Anlauf)"
+
+    async def failed(self, reason) -> bool:
+        """The request itself failed. True: send the next one."""
+        reason = " ".join(str(reason or "").split()) or "unbekannter Fehler"
+        self.last_err = reason
+        low = reason.lower()
+        if self.think_off and "think" in low and "support" in low:
+            self.think_off = False
+            return True
+        if self.repeat_left > 0:
+            self.repeat_left -= 1
+            self.round += 1
+            self.notes.append(
+                f"ein Anlauf {self.to} ist gescheitert (`{_short_reason(reason)}`) "
+                "und wurde wiederholt"
+            )
+            await asyncio.sleep(self.PAUSE)
+            return True
+        return False
+
+    def unusable(self, reason: str) -> bool:
+        """An answer arrived, but it is of no use. True: send the next one."""
+        self.last_err = reason
+        if not self.inline:
+            self.inline = True
+            self.round += 1
+            return True
+        if self.think_off:
+            self.think_off = False
+            self.round += 1
+            self.notes.append(
+                f"{self.who} hat nichts Brauchbares geliefert ({reason}), "
+                "letzter Anlauf ohne abgeschaltetes Denken"
+            )
+            return True
+        return False
+
+
+class _SlotPool:
+    """v0.20.0: the GPU slots of one series, one worker per slot.
+
+    Alpaka (v5.5+) hands out one image slot per ComfyUI instance. A
+    series hands its jobs to the pool; every worker takes the next open
+    job as soon as its instance is free, so a faster card simply renders
+    more of them (the last job is left to the faster card if that one
+    will have it ready sooner, see _better_left). The series fetches the
+    results in job order with result(i), so its output looks exactly as
+    before.
+
+    Robustness: a job that failed on one instance is tried once more on
+    another one, if there is one. An instance that cannot be reached
+    leaves the pool at once; an instance whose failures did not repeat
+    elsewhere leaves it after POOL_BLAME_LIMIT of them. While a job is
+    in trouble (waiting for its second try, or failed for good and not
+    yet shown by the series), no later job starts (_hold_from). With one
+    worker (one instance, an older
+    Alpaka, no Alpaka, parallel_series off) the jobs run strictly one
+    after another, as in earlier versions.
+
+    Instances that become reachable while the series runs: the slots
+    are asked for when the series starts, one per instance that answers
+    at that moment - an instance started later used to stay unused until
+    the series was over. Now the pool looks again right before a worker
+    takes a job (_look_again), but only while it uses fewer instances
+    than Alpaka knows and a further job is open: GET /proxy/comfy (Alpaka
+    probes its instances on that request, nothing is polled in between),
+    in the background - the job does not wait for it. For every instance
+    that answers beyond the ones in use, a further slot is asked for
+    (_more), and the new worker takes the next open job. An instance
+    that dropped out with a lost connection may come back this way (as
+    a new worker; a job never goes twice to the same instance, see
+    _had); when it is lost again (POOL_LOSS_LIMIT) it stays out, so that
+    an instance that keeps crashing cannot make every job fail first.
+    An instance left out because its failures went through elsewhere
+    stays out; that count belongs to the instance and survives its
+    return."""
+
+    def __init__(self, pipe, emitter, label, tag, status_label, comfy, jobs):
+        self.pipe = pipe
+        self.emitter = emitter
+        self.label = label
+        self.tag = tag
+        self.status_label = status_label
+        comfy = comfy or {}
+        self.fallback = comfy.get("base") or pipe.valves.comfy_url.rstrip("/")
+        self.count = int(comfy.get("count") or 0)  # instances Alpaka knows
+        self.named = self.count > 1
+        want = int(comfy.get("online") or 0)
+        if not getattr(pipe.valves, "parallel_series", True):
+            want = 1
+        # further instances may join while the series runs (_look_again)
+        self.grow = (
+            self.named
+            and bool(pipe.valves.use_alpaka_proxy)
+            and bool(getattr(pipe.valves, "parallel_series", True))
+        )
+        self._looking: Optional[asyncio.Task] = None
+        self._lost_count: dict = {}  # instance -> lost connections in this series
+        self._loss_note: dict = {}  # instance -> its "nicht mehr erreichbar" note
+        self._barred: set = set()  # instances that are not taken in again
+        self.want = max(1, min(want, int(jobs)))
+        self.total = int(jobs)
+        self._beats: list = []
+        self.workers: list = []
+        self.notes: list = []
+        self.abort_note: Optional[str] = None
+        self.lost = False
+        self.on_final: Optional[Callable] = None
+        self._jobs: list = []
+        self._pending: list = []
+        self._results: dict = {}
+        self._tasks: list = []
+        self._extra: list = []
+        self._aborts: list = []
+        self._event = asyncio.Event()
+        self._started = False
+        self._closed = False
+        self._asked = 0  # the series has looked at all results before this one
+
+    # -- slots ---------------------------------------------------------
+
+    @property
+    def slot_id(self) -> Optional[str]:
+        """The first slot: marks the translation request (pass-through)."""
+        return self.workers[0]["slot_id"] if self.workers else None
+
+    async def open(self) -> Optional[str]:
+        """Get the first slot - waiting shows in the status line - and
+        ask for the others in the background. Returns an error text or
+        None. Without Alpaka there is one worker without a slot."""
+        if not self.pipe.valves.use_alpaka_proxy:
+            self._add_worker({"id": None, "base": "", "name": ""})
+            return None
+        slot, err = await self.pipe._acquire_slot(
+            self.emitter, self.label, self.tag, self.status_label,
+            jobs=self.progress(),
+        )
+        if err:
+            return err
+        self._add_worker(slot)
+        for _ in range(self.want - 1):
+            self._extra.append(asyncio.create_task(self._more()))
+        return None
+
+    async def _more(self, late: bool = False):
+        """A further slot, waited for silently. It joins whenever Alpaka
+        grants it - at once if the instance is free, later if somebody
+        else is still rendering there, never if a chat request is next.
+        late: asked for while the series was already running (see
+        _look_again) - given back if no job is left for that instance."""
+        slot, err = await self.pipe._acquire_slot(
+            None, self.label, self.tag, self.status_label, quiet=True,
+            jobs=self.progress(),
+        )
+        if err or not slot:
+            return
+        key = self._key(slot.get("name"), slot.get("base") or self.fallback)
+        if (
+            self._closed
+            or self._all_final()
+            or key in self._barred
+            or (late and all(key in self._tried_keys(j) for j in self._pending))
+        ):
+            await asyncio.shield(self.pipe._release_slot(slot["id"]))
+            return
+        self._add_worker(slot, late=late)
+
+    @staticmethod
+    def _key(name, base) -> str:
+        """What an instance is remembered by: its address as Alpaka
+        gives it (the same text in a slot and in the overview), else its
+        name - names need not be unique."""
+        return str(base or name or "").strip().rstrip("/").lower()
+
+    def _active(self) -> int:
+        return sum(
+            1 for w in self.workers if w["alive"] and not w["retire"] and not w["released"]
+        )
+
+    def _look_again(self):
+        """Called right before a worker takes a job: has a further
+        instance become reachable? Starts at most one look at a time, in
+        the background, and only while the series uses fewer instances
+        than Alpaka knows (and may still take in) and a job beyond the
+        one being taken is open."""
+        if not self.grow or self._closed:
+            return
+        if self._looking is not None and not self._looking.done():
+            return
+        if len(self._pending) < 2:
+            return
+        waiting = sum(1 for t in self._extra if not t.done())
+        if self._active() + waiting >= self.count - len(self._barred):
+            return
+        self._looking = asyncio.create_task(self._look())
+
+    async def _look(self):
+        try:
+            comfy = await self.pipe._comfy_overview()
+            if self._closed:
+                return
+            usable = [
+                i
+                for i in ((comfy or {}).get("instances") or [])
+                if i.get("online")
+                and self._key(i.get("name"), i.get("url")) not in self._barred
+            ]
+            waiting = sum(1 for t in self._extra if not t.done())
+            need = min(len(usable) - self._active() - waiting, len(self._pending))
+            for _ in range(max(0, need)):
+                self._extra.append(asyncio.create_task(self._more(late=True)))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass  # looking again must never disturb the series
+
+    def _joined(self, w: dict):
+        """Note for an instance that came (back) while the series ran -
+        written when it takes its first job."""
+        name = w["name"] or "Eine weitere ComfyUI-Instanz"
+        if w["key"] not in self._lost_count:
+            self.notes.append(f"{name} kam während der Serie dazu")
+            return
+        back = f"{name} war zwischendurch nicht erreichbar und kam später wieder dazu"
+        old = self._loss_note.pop(w["key"], None)
+        if old and old in self.notes:
+            self.notes[self.notes.index(old)] = back
+        else:
+            self.notes.append(back)
+
+    def _add_worker(self, slot: dict, late: bool = False):
+        name = slot.get("name") or ""
+        base = slot.get("base") or self.fallback
+        key = self._key(name, base)
+        w = {
+            "id": len(self.workers),
+            "slot_id": slot.get("id"),
+            "base": base,
+            "name": name,
+            "key": key,  # the instance - a returning one gets a new worker
+            "late": late,  # joined while the series ran, no job taken yet
+            "state": {"lost": False},
+            "hb": None,
+            "alive": True,
+            "retire": False,
+            "released": False,
+            "busy": False,
+            "status": "",
+            "done": 0,
+            # failures that went through elsewhere count per instance
+            "blamed": max((v["blamed"] for v in self.workers if v["key"] == key), default=0),
+            "t0": 0.0,  # start of the running job
+            "spent": 0.0,  # seconds of the jobs that went through
+            "avg": 0.0,  # ... per job (0 = none finished yet)
+        }
+        w["emit"] = self._emitter_for(w)
+        if w["slot_id"]:
+            w["hb"] = asyncio.create_task(
+                self.pipe._heartbeat_loop(w["slot_id"], w["state"], self.progress)
+            )
+        self.workers.append(w)
+        if self._started:
+            self._tasks.append(asyncio.create_task(self._work(w)))
+            self._beat()  # the new slot may carry older numbers
+        self._notify()
+
+    def progress(self) -> tuple:
+        """(jobs of the series, settled so far) for Alpaka's status
+        (v5.6+): whoever waits behind the series is told how many images
+        are still to come."""
+        return self.total, len(self._results)
+
+    def _beat(self):
+        """Tell Alpaka the progress right away (an extra heartbeat per
+        slot) instead of with the next regular one up to 10 s later."""
+        if self._closed:
+            return
+        total, done = self.progress()
+        self._beats = [t for t in self._beats if not t.done()]
+        for w in self.workers:
+            if w["slot_id"] and w["alive"] and not w["released"]:
+                self._beats.append(
+                    asyncio.create_task(
+                        self.pipe._proxy_post(
+                            "/proxy/heartbeat",
+                            {"slot_id": w["slot_id"], "jobs_total": total, "jobs_done": done},
+                            timeout_s=8,
+                        )
+                    )
+                )
+
+    def where(self, w: dict) -> str:
+        """Instance name for status and info lines - only where Alpaka
+        knows more than one instance, otherwise it says nothing new."""
+        return w["name"] if self.named else ""
+
+    def _emitter_for(self, w: dict):
+        """Status lines of all busy workers side by side in ONE line;
+        everything else goes straight through."""
+
+        async def emit(event):
+            if isinstance(event, dict) and event.get("type") == "status":
+                w["status"] = str((event.get("data") or {}).get("description") or "")
+                texts = [v["status"] for v in self.workers if v["busy"] and v["status"]]
+                await self.pipe._emit(self.emitter, " · ".join(texts))
+            elif self.emitter:
+                out = self.emitter(event)
+                if inspect.isawaitable(out):
+                    await out
+
+        return emit
+
+    # -- jobs ----------------------------------------------------------
+
+    def start(self, runs: list, on_final: Optional[Callable] = None):
+        """runs: one coroutine function per job, called as run(worker)
+        and returning a _render_job result (or kind "skipped"; a result
+        with "noretry" is never repeated elsewhere). on_final(idx, res)
+        is called once per job when its result is settled."""
+        self.on_final = on_final
+        self._jobs = [
+            {"idx": i, "run": run, "tried": [], "gone": [], "last": None}
+            for i, run in enumerate(runs)
+        ]
+        self._pending = list(self._jobs)
+        self._started = True
+        for w in self.workers:
+            self._tasks.append(asyncio.create_task(self._work(w)))
+
+    async def result(self, idx: int) -> dict:
+        """The settled result of job idx; waits for it. The series asks
+        in job order - asking for idx says it has dealt with everything
+        before it (see _hold_from)."""
+        if idx > self._asked:
+            self._asked = idx
+            self._notify()
+        while idx not in self._results:
+            if self._tasks and all(t.done() for t in self._tasks):
+                # no worker left (cannot happen after _leave, but a
+                # series must never hang here)
+                self._final(self._jobs[idx], self._nobody(), None)
+                break
+            await self._event.wait()
+        return self._results[idx]
+
+    def _notify(self):
+        event, self._event = self._event, asyncio.Event()
+        event.set()
+
+    def _all_final(self) -> bool:
+        return self._started and len(self._results) >= len(self._jobs)
+
+    @staticmethod
+    def _nobody() -> dict:
+        return {
+            "kind": "conn",
+            "short": "keine ComfyUI-Instanz mehr verfügbar",
+            "text": "Keine ComfyUI-Instanz mehr verfügbar.",
+            "notes": [],
+        }
+
+    def _hold_from(self) -> Optional[int]:
+        """Index of the first job in trouble, or None: a job that failed
+        on one instance and still waits for its second try, or one that
+        failed for good and that the series has not yet moved past.
+        Jobs AFTER it do not start until that is settled: the series may
+        be about to end (3 failures in a row) or to skip an editor, and
+        it shows a failure before the next job goes out - as it did when
+        the jobs ran one after another. It also keeps an instance that
+        fails everything from burning through the rest of the series.
+        Jobs before it (and the second try itself) still run; the series
+        needs their results to get there."""
+        held = [
+            idx
+            for idx, res in self._results.items()
+            if idx >= self._asked and res.get("kind") not in ("ok", "skipped")
+        ]
+        held += [
+            j["idx"] for j in self._jobs if j["tried"] and j["idx"] not in self._results
+        ]
+        return min(held) if held else None
+
+    def _takeable(self, w: dict) -> list:
+        """The open jobs worker w may start now, in queue order."""
+        limit = self._hold_from()
+        return [
+            j
+            for j in self._pending
+            if not self._had(j, w) and (limit is None or j["idx"] <= limit)
+        ]
+
+    def _tried_keys(self, job: dict) -> set:
+        """The instances on which job already failed."""
+        return {v["key"] for v in self.workers if v["id"] in job["tried"]}
+
+    def _had(self, job: dict, w: dict) -> bool:
+        """Did job already fail on w's instance - on w itself or on an
+        earlier worker of an instance that dropped out and came back?"""
+        return w["key"] in self._tried_keys(job)
+
+    def _others_for(self, job: dict) -> bool:
+        return any(
+            v["alive"] and not v["retire"] and not self._had(job, v)
+            for v in self.workers
+        )
+
+    async def _work(self, w: dict):
+        try:
+            while not self._closed and w["alive"] and not w["retire"]:
+                mine = self._takeable(w)
+                if not mine:
+                    if self._all_final():
+                        break
+                    await self._event.wait()
+                    continue
+                job = mine[0]
+                pause = self._better_left(w, mine)
+                if pause:
+                    event = self._event
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=pause)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                self._look_again()  # a further instance reachable by now?
+                self._pending.remove(job)
+                if w["late"]:
+                    w["late"] = False
+                    self._joined(w)
+                w["busy"] = True
+                w["t0"] = time.monotonic()
+                try:
+                    res = await job["run"](w)
+                except asyncio.CancelledError as e:
+                    note = getattr(e, "comfy_note", None)
+                    if note:
+                        self._aborts.append(note)
+                    raise
+                except Exception as e:  # a bug must not hang the series
+                    res = {
+                        "kind": "error",
+                        "short": f"interner Fehler ({type(e).__name__}: {e})",
+                        "text": f"Interner Fehler: {type(e).__name__}: {e}",
+                        "notes": [],
+                        "noretry": True,
+                    }
+                finally:
+                    w["busy"] = False
+                    w["status"] = ""
+                self._settle(w, job, res)
+        finally:
+            w["alive"] = False
+            await self._leave(w)
+
+    def _settle(self, w: dict, job: dict, res: dict):
+        kind = res.get("kind")
+        if kind in ("ok", "skipped") or res.get("noretry"):
+            if kind == "ok":
+                w["done"] += 1
+                w["spent"] += time.monotonic() - w["t0"]
+                w["avg"] = w["spent"] / w["done"]
+                for v in self.workers:
+                    # a lost connection has its own count (_lost_count)
+                    if v["id"] in job["tried"] and v["id"] not in job["gone"]:
+                        self._blame(v, w)
+            self._final(job, res, w)
+            return
+        job["tried"].append(w["id"])
+        job["last"] = (res, w)
+        if kind == "conn":
+            w["alive"] = False  # unreachable: this worker ends
+            job["gone"].append(w["id"])
+            key = w["key"]
+            self._lost_count[key] = self._lost_count.get(key, 0) + 1
+            again = self._lost_count[key] >= POOL_LOSS_LIMIT
+            if again:
+                self._barred.add(key)  # it is not taken in again
+            if self._others_for(job):
+                who = w["name"] or "Eine ComfyUI-Instanz"
+                if again:
+                    self.notes.append(
+                        f"{who} war erneut nicht erreichbar – für den Rest "
+                        "der Serie nicht mehr verwendet"
+                    )
+                else:
+                    note = f"{who} war nicht mehr erreichbar – der Rest lief ohne sie"
+                    self.notes.append(note)
+                    self._loss_note[key] = note  # rewritten if it comes back
+        if self._others_for(job):
+            self._pending.insert(0, job)  # the next free worker repeats it
+            self._notify()
+        else:
+            self._final(job, res, w)
+
+    def _better_left(self, w: dict, mine: list) -> float:
+        """Seconds worker w should wait instead of taking a job now, 0 =
+        take it. It waits when another instance will have finished ALL
+        open jobs before w could finish a single one - in practice the
+        last job of a series and the slower card: 49 s there, while the
+        faster one is free in 3 s and needs 26 s. Judged by the average
+        job time of each instance in this series, so nothing is held
+        back before both have finished a job. An instance whose job is
+        clearly overdue is not waited for."""
+        if not w["avg"]:
+            return 0.0
+        now = time.monotonic()
+        for v in self.workers:
+            if v is w or not v["alive"] or v["retire"] or not v["busy"] or not v["avg"]:
+                continue
+            if any(self._had(j, v) for j in mine):
+                continue  # a job only w can still take
+            elapsed = now - v["t0"]
+            if elapsed > v["avg"] * 1.5 + 5:
+                continue
+            left = max(0.0, v["avg"] - elapsed)
+            if left + len(mine) * v["avg"] < w["avg"]:
+                return left + 1.0
+        return 0.0
+
+    def _blame(self, v: dict, by: dict):
+        """A job failed on v and went through on another instance."""
+        # the count belongs to the instance: if it dropped out and came
+        # back since, its current worker carries it
+        v = next((u for u in reversed(self.workers) if u["key"] == v["key"]), v)
+        v["blamed"] += 1
+        if (
+            v["blamed"] >= POOL_BLAME_LIMIT
+            and not v["retire"]
+            and any(u is not v and u["alive"] and not u["retire"] for u in self.workers)
+        ):
+            v["retire"] = True
+            self._barred.add(v["key"])  # and it is not taken in again
+            self.notes.append(
+                f"{v['name'] or 'Eine ComfyUI-Instanz'}: {v['blamed']} Aufträge "
+                f"scheiterten dort und liefen auf "
+                f"{by['name'] or 'der anderen Instanz'} durch – für den Rest "
+                "nicht mehr verwendet"
+            )
+            self._notify()
+
+    def _final(self, job: dict, res: dict, w: Optional[dict]):
+        if job["idx"] in self._results:
+            return
+        res = dict(res)
+        res["where"] = self.where(w) if w else ""
+        if res.get("kind") != "ok" and len(job["tried"]) > 1 and self.named:
+            # failed everywhere it was tried: name all of them
+            res["where"] = " und ".join(
+                v["name"] for v in self.workers if v["id"] in job["tried"] and v["name"]
+            )
+        if res.get("kind") == "ok" and job["tried"]:
+            names = [
+                v["name"] or "anderer Instanz"
+                for v in self.workers
+                if v["id"] in job["tried"]
+            ]
+            res["notes"] = list(res.get("notes") or []) + [
+                f"zuerst auf {', '.join(names)} gescheitert, dann auf "
+                f"{(w or {}).get('name') or 'der anderen Instanz'} wiederholt"
+            ]
+        self._results[job["idx"]] = res
+        self._beat()
+        if self.on_final:
+            try:
+                self.on_final(job["idx"], res)
+            except Exception:
+                pass
+        self._notify()
+
+    async def _leave(self, w: dict):
+        """Worker ends: stop its heartbeat, give its slot back, settle
+        the jobs nobody is left for."""
+        if w["hb"] is not None:
+            w["hb"].cancel()
+        if w["state"].get("lost"):
+            self.lost = True
+        if w["slot_id"] and not w["released"]:
+            w["released"] = True
+            # shield: the release must go through even on a second stop
+            await asyncio.shield(self.pipe._release_slot(w["slot_id"]))
+        if not self._closed:
+            for job in list(self._pending):
+                if not self._others_for(job):
+                    self._pending.remove(job)
+                    last = job["last"]
+                    if last:
+                        self._final(job, last[0], last[1])
+                    else:
+                        self._final(job, self._nobody(), None)
+        self._notify()
+
+    async def close(self):
+        """Stop everything: running jobs are withdrawn from ComfyUI (as
+        with the stop button), waiting slot requests are cancelled, all
+        slots are released. Safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        for t in self._beats:  # progress reports that are still on their way
+            t.cancel()
+        tasks = self._tasks + self._extra
+        if self._looking is not None:
+            tasks = tasks + [self._looking]
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except asyncio.CancelledError as e:
+                note = getattr(e, "comfy_note", None)
+                if note and note not in self._aborts:
+                    self._aborts.append(note)
+            except Exception:
+                pass
+        for w in self.workers:  # workers that never got a task
+            w["alive"] = False
+            await self._leave(w)
+        if self._aborts:
+            self.abort_note = "; ".join(dict.fromkeys(self._aborts))
+        self._notify()
+
+    def share_text(self) -> str:
+        """Who rendered how much, for the closing line: "5× RTX 5070 Ti,
+        3× RTX 5060 Ti" - empty where Alpaka knows only one instance."""
+        if not self.named:
+            return ""
+        shares: dict = {}  # an instance that came back has two workers
+        for w in self.workers:
+            if w["done"] and w["name"]:
+                entry = shares.setdefault(w["key"], [w["name"], 0])
+                entry[1] += w["done"]
+        return ", ".join(f"{n}× {name}" for name, n in shares.values())
+
+
 class Pipe:
     class Valves(BaseModel):
         comfy_url: str = Field(
             default="http://host.docker.internal:8189",
-            description="Basis-URL der ComfyUI-Instanz, ohne abschließenden Schrägstrich.",
+            description=(
+                "Basis-URL der ComfyUI-Instanz, ohne abschließenden Schrägstrich. "
+                "Mit Alpaka v5.5+ und mehreren Instanzen: die Instanz für Uploads "
+                "und Auswahllisten; gerechnet wird dort, wo Alpaka den Slot zuteilt."
+            ),
         )
         timeout_seconds: int = Field(
             default=900,
@@ -1523,6 +2453,30 @@ class Pipe:
                 "prügeln. Aus = Verhalten wie v0.12.4 (für Umgebungen ohne "
                 "Alpaka). Ist Alpaka bei aktivem Schalter nicht erreichbar, "
                 "gibt es eine klare Fehlermeldung statt stillem Direktbetrieb."
+            ),
+        )
+        parallel_series: bool = Field(
+            default=True,
+            description=(
+                "Serien (--serie/--los, --editserie, mehrere Eingabebilder) auf "
+                "alle erreichbaren ComfyUI-Instanzen verteilen, die Alpaka "
+                "(v5.5+) kennt. Aus = eine Serie belegt nur eine Instanz, "
+                "die andere bleibt für weitere Bildaufträge frei."
+            ),
+        )
+        instance_file_suffix: str = Field(
+            default="",
+            description=(
+                "Namenszusatz der Ausgabedateien je ComfyUI-Instanz, wenn Alpaka "
+                "mehrere kennt: Name=Zusatz, getrennt durch Komma oder "
+                "Zeilenumbruch, z. B. RTX 5070 Ti=a, RTX 5060 Ti=b - aus "
+                "ComfyUI_00012_.png wird ComfyUI_a_00012_.png. Ohne Eintrag gilt "
+                "der Name der Instanz (ComfyUI_rtx-5070-ti_00012_.png). Nötig, "
+                "weil Instanzen mit gemeinsamem Ausgabeordner sonst dieselbe "
+                "Dateinummer ziehen und sich Dateien überschreiben. Erlaubt "
+                "sind Buchstaben, Ziffern und Bindestrich; vor eine Ziffer am "
+                "Anfang setzt die Pipe ein i. Derselbe Zusatz für zwei "
+                "Instanzen gilt nicht - dort greift wieder der Name."
             ),
         )
         translate_model: str = Field(
@@ -2060,8 +3014,15 @@ class Pipe:
         return raw
 
     async def _translate(
-        self, session, text: str, slot_id: Optional[str] = None
+        self,
+        session,
+        text: str,
+        slot_id: Optional[str] = None,
+        notes: Optional[list] = None,
     ) -> tuple[Optional[str], Optional[str]]:
+        """Returns (English text, error). notes (the list behind the info
+        line) receives what happened on the way - a failed attempt that
+        was repeated (v0.20.0)."""
         v = self.valves
         url = v.ollama_url.rstrip("/") + "/api/generate"
         base = {
@@ -2077,33 +3038,40 @@ class Pipe:
             base["x_owui_slot"] = slot_id
         # Anchor format: small models otherwise tend to echo the input back
         anchored = f"Text:\n{text}\n\nEnglish:"
-        # Order of attempts:
-        # 1. with thinking switched off (saves a lot of time on reasoning models)
-        # 2. without the think field, in case the model has no thinking (Ollama then answers with an error)
-        # 3. instruction inside the prompt instead of the system role, in case the template has none
-        attempts = [
-            {**base, "prompt": anchored, "system": v.translate_system, "think": False},
-            {**base, "prompt": anchored, "system": v.translate_system},
-            {**base, "prompt": f"{v.translate_system}\n\n{anchored}"},
-        ]
-        last_err = None
-        for payload in attempts:
+        # Thinking stays off (saves a lot of time on reasoning models);
+        # what happens when an attempt fails: see _LlmAttempts (v0.20.0).
+        plan = _LlmAttempts("der Übersetzung", "das Übersetzungsmodell")
+        for _ in range(6):  # the plan ends earlier, the bound is a safety net
+            payload = plan.payload(base, anchored, v.translate_system)
+            reason = None
+            data: Any = None
             try:
                 async with session.post(url, json=payload) as resp:
                     if resp.status != 200:
-                        last_err = f"HTTP {resp.status}"
-                        continue
-                    data = await resp.json()
+                        detail = _ollama_error(await resp.text())
+                        reason = f"HTTP {resp.status} {detail}".strip()
+                    else:
+                        data = await resp.json()
             except Exception as e:
-                last_err = str(e)
-                continue
-            out = data.get("response", "")
+                reason = f"{type(e).__name__}: {e}".rstrip(": ")
+            if reason is None and not isinstance(data, dict):
+                reason = "Antwort ist kein JSON-Objekt"
+            if reason is None and data.get("error"):
+                reason = _ollama_error(data["error"])
+            if reason is not None:
+                if await plan.failed(reason):
+                    continue
+                break
+            out = str(data.get("response") or "")
             out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
             out = out.strip().strip('"').strip()
             if out:
+                if notes is not None:
+                    notes.extend(plan.notes)
                 return out, None
-            last_err = "leere Antwort"
-        return None, last_err
+            if not plan.unusable("leere Antwort"):
+                break
+        return None, _short_reason(plan.last_err or "unbekannter Fehler")
 
     def _protect(self, text: str) -> tuple[str, list[str]]:
         """Keep text in double quotes out of the translation."""
@@ -2452,7 +3420,10 @@ class Pipe:
         if not original:
             return "\n\n".join(blocks)
         if side_by_side and blocks and all("\n" not in b for b in blocks):
-            rows = "\n".join(f"| {original} | {b} |" for b in blocks)
+            # v0.20.0: images start at the top of their cells (CELL_TOP)
+            # and both columns are equally wide (CELL_SPACER)
+            left = CELL_TOP + original + CELL_SPACER
+            rows = "\n".join(f"| {left} | {CELL_TOP}{b}{CELL_SPACER} |" for b in blocks)
             return "| Original | Ergebnis |\n|---|---|\n" + rows
         return "*Original*\n\n" + original + "\n\n" + "\n\n".join(blocks)
 
@@ -2738,7 +3709,7 @@ class Pipe:
 
     async def _normalize_standalone(self, wf: dict, h: dict, values: dict):
         """Like _normalize, but opens its own short connection."""
-        base = self.valves.comfy_url.rstrip("/")
+        base = (await self._comfy_overview())["base"]
         try:
             timeout = aiohttp.ClientTimeout(total=20)
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -3055,59 +4026,133 @@ class Pipe:
             return None, f"{type(e).__name__}: {e}"
 
     async def _slot_position(self, tag: str):
-        """Own position among Alpaka's waiting entries (or None)."""
+        """Own position among Alpaka's waiting entries (or None) and,
+        v0.20.0, a hint if the cards are held by an image series:
+        (position, " hinter einer Bildserie (noch 4 von 10 Bildern)")."""
         try:
             timeout = aiohttp.ClientTimeout(total=5)
             async with aiohttp.ClientSession(timeout=timeout) as s:
                 async with s.get(self._proxy_base() + "/proxy/status") as resp:
                     st = await resp.json()
         except Exception:
-            return None
+            return None, ""
+        position = None
         for entry in st.get("queue") or []:
             if entry.get("kind") == "image" and entry.get("tag") == tag:
-                return entry.get("position")
-        return None
+                position = entry.get("position")
+                break
+        try:
+            hint = self._alpaka_series_hint(st, tag)
+        except Exception:
+            hint = ""  # display only
+        return position, hint
+
+    @staticmethod
+    def _alpaka_series_hint(st: dict, own_tag: str = "") -> str:
+        """v0.20.0: what a waiting image job is waiting behind, if that
+        is an image series - a series keeps its slots until its last
+        image. Empty if a single image job holds one of the cards (that
+        one may be free much sooner) or if the series is the own one."""
+        slots = st.get("slots")
+        if not isinstance(slots, list) or not slots:
+            return ""
+        if any(isinstance(sl, dict) and sl.get("tag") == own_tag for sl in slots):
+            return ""
+        run_img, run_series, _wi, _ws = Pipe._alpaka_image_units(st, [])
+        if run_img or not run_series:
+            return ""
+        if len(run_series) > 1:
+            return f" hinter {len(run_series)} Bildserien"
+        left, total = run_series[0]
+        if left is not None and left > 0:
+            return f" hinter einer Bildserie (noch {left} von {total} Bildern)"
+        return " hinter einer Bildserie"
 
     async def _acquire_slot(
-        self, emitter, name: str, tag: str, status_label: Optional[str] = None
+        self,
+        emitter,
+        name: str,
+        tag: str,
+        status_label: Optional[str] = None,
+        quiet: bool = False,
+        jobs: Optional[tuple] = None,
     ):
-        """Blocking acquire with position display. Returns (slot_id, err).
+        """Blocking acquire with position display. Returns (slot, err).
         A user abort cancels the request - Alpaka's socket peek then
         removes the waiting entry by itself. Waiting is deliberately NOT
         bounded by timeout_seconds (slot specification).
         name is the slot label at Alpaka; status_label (v0.14.0) replaces it
-        in the status line, e.g. "Serie" for a series slot."""
+        in the status line, e.g. "Serie" for a series slot.
+
+        v0.20.0: slot is a dict - "id" (slot_id), "base" (address of the
+        ComfyUI instance Alpaka v5.5+ assigned, "" with older proxies or
+        without configured instances: the caller then uses comfy_url) and
+        "name" (label of that instance). The request opts in with
+        "multi": true; older proxies ignore the field. quiet: no status
+        line while waiting (further slots of a series). jobs: (total,
+        done) of a series - Alpaka v5.6+ shows them to whoever waits
+        behind it, older proxies ignore the fields."""
         shown = status_label or name
+        body = {"label": name, "tag": tag, "multi": True}
+        if jobs:
+            body["jobs_total"], body["jobs_done"] = int(jobs[0]), int(jobs[1])
         timeout = aiohttp.ClientTimeout(total=None)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as s:
                 post = asyncio.ensure_future(
                     s.post(
                         self._proxy_base() + "/proxy/acquire",
-                        json={"label": name, "tag": tag},
+                        json=body,
                     )
                 )
                 try:
                     while True:
-                        done, _ = await asyncio.wait({post}, timeout=1.5)
+                        done, _ = await asyncio.wait(
+                            {post}, timeout=None if quiet else 1.5
+                        )
                         if post in done:
                             break
-                        pos = await self._slot_position(tag)
+                        pos, behind = await self._slot_position(tag)
                         if pos:
                             await self._emit(
                                 emitter,
-                                f"{shown}: wartet auf freie GPU — "
+                                f"{shown}: wartet auf freie GPU{behind} — "
                                 f"Position {pos} in der Warteschlange ...",
                             )
                         else:
                             await self._emit(
-                                emitter, f"{shown}: wartet auf freie GPU ..."
+                                emitter, f"{shown}: wartet auf freie GPU{behind} ..."
                             )
                     resp = post.result()
                 except asyncio.CancelledError:
+                    if post.done() and not post.cancelled() and not post.exception():
+                        # granted in the very moment of the abort: give
+                        # the slot back instead of letting its lease run out
+                        try:
+                            data = await asyncio.shield(post.result().json())
+                            if data.get("slot_id"):
+                                await asyncio.shield(
+                                    self._release_slot(data["slot_id"])
+                                )
+                        except BaseException:
+                            pass
                     post.cancel()
                     raise
                 async with resp:
+                    if resp.status == 503:
+                        # v0.20.0: Alpaka v5.5 probed every instance, none answered
+                        names: list = []
+                        try:
+                            info = await resp.json()
+                            names = [
+                                str(i.get("name") or i.get("url") or "?")
+                                for i in (info.get("instances") or [])
+                            ]
+                        except Exception:
+                            pass
+                        return None, SLOT_ERR_NO_INSTANCE + (
+                            ": " + ", ".join(names) if names else ""
+                        )
                     if resp.status != 200:
                         return None, f"HTTP {resp.status}"
                     data = await resp.json()
@@ -3118,17 +4163,65 @@ class Pipe:
         slot_id = data.get("slot_id")
         if not slot_id:
             return None, "Antwort ohne slot_id"
-        return slot_id, None
+        return {
+            "id": slot_id,
+            "base": str(data.get("comfy_url") or "").rstrip("/"),
+            "name": str(data.get("instance") or ""),
+        }, None
 
-    async def _heartbeat_loop(self, slot_id: str, state: dict):
+    async def _comfy_overview(self) -> dict:
+        """v0.20.0: what Alpaka (v5.5+) knows about the ComfyUI instances.
+        GET /proxy/comfy makes it probe all of them at that moment.
+        Returns a dict:
+          base      address for everything BEFORE the slot (uploads,
+                    option lists): the comfy_url valve - unless that
+                    instance is down while another one answers
+          count     configured instances (0: unknown or none)
+          online    how many of them answered
+          instances Alpaka's list (name, url, online, busy ...)
+          note      set when base is not the valve instance
+        Without Alpaka, with an older Alpaka or without instances there
+        everything stays with the valve. Never raises."""
+        valve = self.valves.comfy_url.rstrip("/")
+        out = {"base": valve, "count": 0, "online": 0, "instances": [], "note": ""}
+        if not self.valves.use_alpaka_proxy:
+            return out
+        data, err = await self._proxy_get("/proxy/comfy", timeout_s=12)
+        insts = (data or {}).get("instances") if not err else None
+        if not isinstance(insts, list) or not insts:
+            return out
+        insts = [i for i in insts if isinstance(i, dict) and i.get("url")]
+        online = [i for i in insts if i.get("online")]
+        out.update(count=len(insts), online=len(online), instances=insts)
+
+        def same(url) -> bool:
+            return str(url or "").rstrip("/").lower() == valve.lower()
+
+        mine = next((i for i in insts if same(i.get("url"))), None)
+        if mine is not None and not mine.get("online") and online:
+            out["base"] = str(online[0]["url"]).rstrip("/")
+            out["note"] = (
+                f"{mine.get('name') or 'Die ComfyUI-Instanz aus comfy_url'} nicht "
+                f"erreichbar – Vorbereitung über {online[0].get('name') or out['base']}"
+            )
+        return out
+
+    async def _heartbeat_loop(
+        self, slot_id: str, state: dict, progress: Optional[Callable] = None
+    ):
         """Background task from grant to release: one heartbeat every
         10 s. An 'unknown' answer means the lease expired (e.g. Alpaka
         restart) - noted in state, the job itself continues, no
-        re-acquire (slot specification)."""
+        re-acquire (slot specification).
+        v0.20.0: progress() -> (total, done) of a series rides along
+        (Alpaka v5.6+ shows it in its status)."""
         while True:
             await asyncio.sleep(10)
+            payload: dict = {"slot_id": slot_id}
+            if progress:
+                payload["jobs_total"], payload["jobs_done"] = progress()
             data, err = await self._proxy_post(
-                "/proxy/heartbeat", {"slot_id": slot_id}, timeout_s=8
+                "/proxy/heartbeat", payload, timeout_s=8
             )
             if err or not isinstance(data, dict):
                 continue  # transient - the next round tries again
@@ -3140,22 +4233,43 @@ class Pipe:
         """Give the slot back; idempotent on the proxy side, never raises."""
         await self._proxy_post("/proxy/release", {"slot_id": slot_id})
 
-    async def _comfy_free(self):
+    async def _comfy_free(self) -> list:
         """POST ComfyUI's native /free: unload model weights and clear the
         execution cache, so the VRAM really goes back to the driver.
-        Returns (ok, err); never raises. (v0.13.1)"""
-        try:
-            timeout = aiohttp.ClientTimeout(total=30)
-            async with aiohttp.ClientSession(timeout=timeout) as s:
-                async with s.post(
-                    self.valves.comfy_url.rstrip("/") + "/free",
-                    json={"unload_models": True, "free_memory": True},
-                ) as resp:
-                    if resp.status != 200:
-                        return False, f"HTTP {resp.status}"
-                    return True, None
-        except Exception as e:
-            return False, f"{type(e).__name__}: {e}"
+        (v0.13.1)
+
+        v0.20.0: goes to EVERY instance Alpaka (v5.5+) knows, plus the
+        one from the comfy_url valve if it is not among them. Returns a
+        list of (label, ok, err); err "offline" = Alpaka found the
+        instance not running, nothing was sent. Never raises."""
+        valve = self.valves.comfy_url.rstrip("/")
+        targets: list = []  # (label, url, online)
+        data, err = await self._proxy_get("/proxy/comfy", timeout_s=12)
+        insts = (data or {}).get("instances") if not err else None
+        for inst in insts if isinstance(insts, list) else []:
+            if isinstance(inst, dict) and inst.get("url"):
+                url = str(inst["url"]).rstrip("/")
+                targets.append((str(inst.get("name") or url), url, inst.get("online")))
+        if not any(url.lower() == valve.lower() for _, url, _ in targets):
+            targets.append((valve if targets else "", valve, True))
+
+        async def one(label: str, url: str, online):
+            if online is False:
+                return label, False, "offline"
+            try:
+                timeout = aiohttp.ClientTimeout(total=30)
+                async with aiohttp.ClientSession(timeout=timeout) as s:
+                    async with s.post(
+                        url + "/free",
+                        json={"unload_models": True, "free_memory": True},
+                    ) as resp:
+                        if resp.status != 200:
+                            return label, False, f"HTTP {resp.status}"
+                        return label, True, None
+            except Exception as e:
+                return label, False, f"{type(e).__name__}: {e}"
+
+        return list(await asyncio.gather(*(one(*t) for t in targets)))
 
     async def _queue_position(
         self, session, base: str, prompt_id: str
@@ -3227,6 +4341,16 @@ class Pipe:
         if "fehlgeschlagen" in note:
             text += " — der Auftrag läuft bei ComfyUI womöglich weiter"
         return f"\n\n{text}."
+
+    @staticmethod
+    async def _submit_job(session, base: str, wf: dict):
+        """POST /prompt. Returns (HTTP status, parsed answer or None,
+        error text). Split out in v0.20.0 so that the submission can run
+        shielded (see _render_job)."""
+        async with session.post(f"{base}/prompt", json={"prompt": wf}) as resp:
+            if resp.status != 200:
+                return resp.status, None, await resp.text()
+            return 200, await resp.json(), ""
 
     async def _withdraw_open_job(self, base: str, prompt_id: Optional[str]) -> str:
         """For the connection-error paths: withdraw a job that was accepted
@@ -3301,8 +4425,8 @@ Vorgaben des Workflows.
 Bei Workflows mit Bildeingang dürfen an einer Nachricht mehrere Fotos
 hängen (wie viele, legt die Admin-Valve `max_images` fest, Standard 8).
 Jedes Foto wird mit
-demselben Prompt und denselben Kürzeln bearbeitet, eins nach dem
-anderen; jedes Ergebnis erscheint, sobald es fertig ist.
+demselben Prompt und denselben Kürzeln bearbeitet; die Ergebnisse
+erscheinen in der Reihenfolge der Fotos, jedes sobald es fertig ist.
 
 - **Format:** ohne `--ar` bekommt jedes Ergebnis das Format seines Fotos.
 - **Seed:** ein fester Seed gilt für alle Fotos, sonst bekommt jedes
@@ -3337,7 +4461,7 @@ geht, ist egal.
 ## Bildserien
 
 Ein Sprachmodell schreibt aus einer Vorgabe mehrere englische
-Bildprompts, danach werden sie nacheinander gerendert.
+Bildprompts, danach werden sie der Reihe nach gerendert.
 
 1. `Katze in vier Jahreszeiten, Fotostil --serie 10` -- erzeugt 10
    Prompts und zeigt sie als nummerierte Liste (ohne Zahl: 10).
@@ -3421,7 +4545,13 @@ angehängten Bild), `seed`, `steps`, `aspect_ratio`, `megapixels`,
   `--ar` gewinnt immer; `--arauto 0` schaltet es ab.
 - Bild- und Chat-Aufträge teilen sich die Grafikkarte: ist sie belegt,
   wartet der Bildauftrag — die Statuszeile zeigt die Position. Der
-  Stopp-Knopf bricht auch das Warten ab."""
+  Stopp-Knopf bricht auch das Warten ab.
+- Laufen mehrere ComfyUI-Instanzen (je Grafikkarte eine), rechnen
+  Serien, Edit-Serien und mehrere Fotos auf allen zugleich: jede Karte
+  holt sich den nächsten offenen Auftrag, die Ausgabe bleibt in der
+  gewohnten Reihenfolge. Statuszeile und Info-Zeile nennen die Karte.
+  Scheitert ein Auftrag auf einer Karte, wird er einmal auf der anderen
+  wiederholt."""
 
         if not is_admin:
             return text
@@ -3465,7 +4595,10 @@ Edit-Serie),
 (`fragment | triggerwort` je Zeile), `store_images_as_files`,
 `auto_ar_from_image` (Format aus dem angehängten Bild, global an/aus),
 `proxy_url` (Alpaka-Basis-URL), `use_alpaka_proxy` (GPU-Slot vor jedem
-Bildauftrag; aus = Verhalten wie v0.12.4). Das automatische
+Bildauftrag; aus = Verhalten wie v0.12.4), `parallel_series` (Serien
+auf alle ComfyUI-Instanzen verteilen, siehe unten),
+`instance_file_suffix` (Namenszusatz der Ausgabedateien je Instanz,
+siehe unten). Das automatische
 VRAM-Freiräumen wohnt seit v0.13.2 im Alpaka-Proxy (Saubere Übergabe) —
 zur Laufzeit schaltbar per `--handover`; Alpakas Dateikopf-Konstanten
 sind nur die Erststart-Vorgaben.
@@ -3487,13 +4620,48 @@ Anfrage über `ollama_url`; der Slot wird erst zum Rendern gezogen und
 dann für die ganze Serie gehalten. Ein Systemprompt am Workspace-Modell
 geht bei Serien als feste Vorgabe an das Prompt-Modell.
 
+## Mehrere ComfyUI-Instanzen (Alpaka v5.5+)
+
+Kennt Alpaka mehrere Instanzen (seine `.env`, `ALPAKA_COMFY_<n>_…`),
+vergibt es je Instanz einen Bild-Slot und nennt der Pipe die Adresse.
+Ein einzelnes Bild rechnet auf der zugeteilten Instanz. Serien
+(`--serie`/`--los`, `--editserie`, mehrere Fotos) holen sich je
+erreichbarer Instanz einen Slot und verteilen ihre Aufträge: wer frei
+ist, nimmt den nächsten. `--batch` bleibt ein Auftrag auf einer
+Instanz.
+
+- `comfy_url` ist dann die Instanz für alles vor dem Slot (Uploads,
+  Auswahllisten); ist sie aus und eine andere läuft, nimmt die Pipe
+  diese. Voraussetzung: die Instanzen teilen sich den Input-Ordner.
+- Ein Auftrag, der auf einer Instanz scheitert, wird einmal auf einer
+  anderen wiederholt. Eine nicht erreichbare Instanz scheidet sofort
+  aus, eine mit zwei solchen Fehlschlägen für den Rest der Serie.
+- Eine Instanz, die erst während einer Serie startet, rechnet mit: vor
+  jedem neuen Bildauftrag sieht die Pipe einmal nach, solange die Serie
+  weniger Instanzen nutzt, als Alpaka kennt. Auch eine ausgefallene
+  Instanz darf so wiederkommen; fällt sie in derselben Serie ein
+  zweites Mal aus, bleibt sie draußen.
+- Solange eine Serie alle Slots hält, warten andere Bildaufträge bis
+  zu ihrem Ende. `parallel_series` aus: eine Serie belegt nur eine
+  Instanz, die andere bleibt für weitere Bildaufträge frei.
+- Jede Instanz schreibt unter eigenen Dateinamen: die Pipe hängt an
+  den Namensanfang der Speicherknoten (`filename_prefix`) einen Zusatz
+  an, ohne Einstellung den Namen der Instanz
+  (`ComfyUI_rtx-5070-ti_00012_.png`). Eigene Zusätze nimmt die
+  Admin-Valve `instance_file_suffix` auf (`RTX 5070 Ti=a, RTX 5060
+  Ti=b`). Grund: Instanzen mit gemeinsamem Ausgabeordner ziehen sonst
+  gelegentlich dieselbe Dateinummer und überschreiben sich.
+- Ohne Instanzliste in Alpaka, mit älterem Alpaka oder ohne Alpaka
+  gilt allein `comfy_url`, alles läuft nacheinander wie bisher; die
+  Dateinamen bleiben unverändert.
+
 ## Aufräum-Kommandos (nur Admins)
 
 | Kürzel | Wirkung |
 |---|---|
 | `--kill-ollama-tasks` | bricht alle laufenden Ollama-Anfragen über den Alpaka-Proxy ab |
 | `--unload-ollama [name]` | entlädt Ollama-Modelle per keep_alive 0 (ohne Name: alle) |
-| `--unload-comfy` | gibt ComfyUIs Speicher frei (Modelle entladen, Cache leeren) |
+| `--unload-comfy` | gibt ComfyUIs Speicher frei (Modelle entladen, Cache leeren), bei mehreren Instanzen auf allen |
 | `--handover [on/off/custom]` | zeigt (ohne Wert) oder setzt Alpakas Saubere Übergabe |
 | `--handover-comfy 0/1`, `--handover-ollama 0/1` | Einzelschalter je Richtung (stellt automatisch auf custom) |
 
@@ -3726,7 +4894,12 @@ in der Info-Zeile vermerkt.
         result = None
         # v0.13.0: slot bookkeeping lives here so that EVERY end path of
         # _run (return, error, stop button) releases the GPU slot.
-        slot_ctx = {"slot_id": None, "hb_task": None, "state": {"lost": False}}
+        slot_ctx = {
+            "slot_id": None,
+            "hb_task": None,
+            "state": {"lost": False},
+            "where": "",  # v0.20.0: name of the instance that rendered
+        }
         try:
             result = await self._run(
                 body,
@@ -3762,9 +4935,10 @@ in der Info-Zeile vermerkt.
                     # Pure text output (--help, --loras) needs no duration
                     await self._emit(__event_emitter__, "", done=True)
                 else:
-                    await self._emit(
-                        __event_emitter__, f"Fertig in {_duration(elapsed)}", done=True
-                    )
+                    text = f"Fertig in {_duration(elapsed)}"
+                    if slot_ctx.get("where"):
+                        text += f" · {slot_ctx['where']}"
+                    await self._emit(__event_emitter__, text, done=True)
 
     async def _run(
         self,
@@ -3783,7 +4957,12 @@ in der Info-Zeile vermerkt.
         _slot_ctx = (
             _slot_ctx
             if _slot_ctx is not None
-            else {"slot_id": None, "hb_task": None, "state": {"lost": False}}
+            else {
+                "slot_id": None,
+                "hb_task": None,
+                "state": {"lost": False},
+                "where": "",
+            }
         )
 
         pipe_id = str(body.get("model", "")).split(".")[-1]
@@ -3900,17 +5079,34 @@ in der Info-Zeile vermerkt.
                         detail += " — geladen: " + ", ".join(data["loaded"])
                     out.append(f"**unload abgelehnt:** {detail}")
             if "unload-comfy" in flags:
-                ok_free, err_free = await self._comfy_free()
-                if ok_free:
+                # v0.20.0: every instance Alpaka knows, not only comfy_url
+                freed = await self._comfy_free()
+                done = [label for label, ok, _ in freed if ok]
+                if done:
                     out.append(
                         "**ComfyUI-Speicher freigegeben** "
-                        "(Modelle entladen, Cache geleert)."
+                        "(Modelle entladen, Cache geleert)"
+                        + (": " + ", ".join(done) if len(freed) > 1 else "")
+                        + "."
                     )
-                else:
-                    out.append(
-                        f"**ComfyUI-Freigabe fehlgeschlagen** ({err_free}) — "
-                        f"läuft ComfyUI unter `{self.valves.comfy_url}`?"
-                    )
+                for label, ok, err_free in freed:
+                    if ok:
+                        continue
+                    if err_free == "offline":
+                        out.append(
+                            f"{label or 'ComfyUI'} läuft nicht — dort ist nichts "
+                            "freizugeben."
+                        )
+                    elif len(freed) > 1:
+                        out.append(
+                            f"**ComfyUI-Freigabe fehlgeschlagen** bei {label} "
+                            f"({err_free})."
+                        )
+                    else:
+                        out.append(
+                            f"**ComfyUI-Freigabe fehlgeschlagen** ({err_free}) — "
+                            f"läuft ComfyUI unter `{self.valves.comfy_url}`?"
+                        )
             if (
                 "handover" in flags
                 or "handover-comfy" in flags
@@ -4072,8 +5268,14 @@ in der Info-Zeile vermerkt.
         msg_flags = dict(flags)
         flags = self._merge_defaults(flags, defaults, command_flags)
 
-        base = self.valves.comfy_url.rstrip("/")
+        # v0.20.0: uploads and option lists go to the instance from the
+        # valve (or, if that one is down, to one that answers); the job
+        # itself runs where Alpaka grants the slot
+        comfy = await self._comfy_overview()
+        base = comfy["base"]
         used: list[str] = []
+        if comfy["note"]:
+            used.append(comfy["note"])
         await self._emit(__event_emitter__, f"{name}: wird vorbereitet ...")
 
         # --- Set the chat title ourselves if no prompt was typed ---
@@ -4199,6 +5401,7 @@ in der Info-Zeile vermerkt.
                             "defaults_note": self._defaults_note(
                                 defaults, msg_flags, user_valves
                             ),
+                            "comfy": comfy,
                         },
                     )
 
@@ -4232,15 +5435,19 @@ in der Info-Zeile vermerkt.
                         (__metadata__ or {}).get("chat_id")
                         or f"comfy-{random.randint(10000, 99999)}"
                     )
-                    slot_id, slot_err = await self._acquire_slot(
+                    slot, slot_err = await self._acquire_slot(
                         __event_emitter__, name, slot_tag
                     )
                     if slot_err:
                         return self._slot_error_text(slot_err)
-                    _slot_ctx["slot_id"] = slot_id
+                    _slot_ctx["slot_id"] = slot["id"]
                     _slot_ctx["hb_task"] = asyncio.create_task(
-                        self._heartbeat_loop(slot_id, _slot_ctx["state"])
+                        self._heartbeat_loop(slot["id"], _slot_ctx["state"])
                     )
+                    # v0.20.0: render on the instance Alpaka assigned
+                    base = slot["base"] or base
+                    if comfy["count"] > 1:
+                        _slot_ctx["where"] = slot["name"]
 
                 # --- Translation ---
                 final_prompt = await self._translate_step(
@@ -4282,11 +5489,20 @@ in der Info-Zeile vermerkt.
 
                 # --- Submit, wait, fetch (v0.14.0: shared core) ---
                 res = await self._render_job(
-                    session, base, wf, h, f"{name}:", __event_emitter__, user_id
+                    session,
+                    base,
+                    wf,
+                    h,
+                    f"{name}:",
+                    __event_emitter__,
+                    user_id,
+                    where=_slot_ctx["where"],
                 )
                 used.extend(res["notes"])
                 if res["kind"] != "ok":
-                    return res["text"]
+                    return res["text"] + self._where_suffix(_slot_ctx["where"])
+                if _slot_ctx["where"]:
+                    used.append(f"gerechnet auf {_slot_ctx['where']}")
 
                 if _slot_ctx["state"].get("lost"):
                     used.append(
@@ -4590,8 +5806,11 @@ in der Info-Zeile vermerkt.
             if k not in COMMAND_FLAGS:
                 flags.pop(k, None)  # start and the style commands
 
-        base = self.valves.comfy_url.rstrip("/")
+        comfy = await self._comfy_overview()  # v0.20.0, as for images
+        base = comfy["base"]
         used: list[str] = []
+        if comfy["note"]:
+            used.append(comfy["note"])
         await self._emit(emitter, f"{name}: wird vorbereitet ...")
 
         if not prompt:
@@ -4683,15 +5902,19 @@ in der Info-Zeile vermerkt.
                         (metadata or {}).get("chat_id")
                         or f"comfy-{random.randint(10000, 99999)}"
                     )
-                    slot_id, slot_err = await self._acquire_slot(
+                    slot, slot_err = await self._acquire_slot(
                         emitter, name, slot_tag
                     )
                     if slot_err:
                         return self._slot_error_text(slot_err)
-                    _slot_ctx["slot_id"] = slot_id
+                    _slot_ctx["slot_id"] = slot["id"]
                     _slot_ctx["hb_task"] = asyncio.create_task(
-                        self._heartbeat_loop(slot_id, _slot_ctx["state"])
+                        self._heartbeat_loop(slot["id"], _slot_ctx["state"])
                     )
+                    # v0.20.0: render on the instance Alpaka assigned
+                    base = slot["base"] or base
+                    if comfy["count"] > 1:
+                        _slot_ctx["where"] = slot["name"]
 
                 res = await self._render_job(
                     session,
@@ -4703,10 +5926,13 @@ in der Info-Zeile vermerkt.
                     user_id,
                     fetch_status="Song wird abgeholt ...",
                     audio=True,
+                    where=_slot_ctx["where"],
                 )
                 used.extend(res["notes"])
                 if res["kind"] != "ok":
-                    return res["text"]
+                    return res["text"] + self._where_suffix(_slot_ctx["where"])
+                if _slot_ctx["where"]:
+                    used.append(f"gerechnet auf {_slot_ctx['where']}")
 
                 if _slot_ctx["state"].get("lost"):
                     used.append(
@@ -5300,7 +6526,22 @@ in der Info-Zeile vermerkt.
             "und den Workflow neu als API exportieren."
         )
 
+    @staticmethod
+    def _where_suffix(where: str) -> str:
+        """v0.20.0: closing paragraph of an error message that names the
+        instance the job ran on - empty with a single instance."""
+        return f"\n\n*Gerechnet auf {where}.*" if where else ""
+
     def _slot_error_text(self, slot_err: str) -> str:
+        if slot_err.startswith(SLOT_ERR_NO_INSTANCE):
+            # v0.20.0: Alpaka (v5.5+) is there, but no ComfyUI answers
+            names = slot_err[len(SLOT_ERR_NO_INSTANCE) :].lstrip(": ")
+            return (
+                "**Keine ComfyUI-Instanz erreichbar.**\n\n"
+                "Alpaka hat alle eingetragenen Instanzen geprüft"
+                + (f" ({names})" if names else "")
+                + ", keine antwortet. Läuft ComfyUI?"
+            )
         return (
             f"**GPU-Slot bei Alpaka nicht erhalten** ({slot_err}).\n\n"
             f"Läuft der Proxy unter `{self._proxy_base()}`? Ohne ihn "
@@ -5523,7 +6764,7 @@ in der Info-Zeile vermerkt.
         if do_translate and self.valves.translate_model:
             await self._emit(emitter, "Prompt wird übersetzt ...")
             masked, kept = self._protect(prompt)
-            english, err = await self._translate(session, masked, slot_id)
+            english, err = await self._translate(session, masked, slot_id, used)
             if err:
                 used.append(f"Übersetzung fehlgeschlagen ({err}), Original verwendet")
             elif english:
@@ -5535,7 +6776,9 @@ in der Info-Zeile vermerkt.
                 else:
                     used.append(f"übersetzt mit {self.valves.translate_model}")
             if h.get("negative") and flags.get("no"):
-                neg_en, neg_err = await self._translate(session, flags["no"], slot_id)
+                neg_en, neg_err = await self._translate(
+                    session, flags["no"], slot_id, used
+                )
                 if neg_en and not neg_err:
                     self._set(wf, h["negative"], neg_en)
         elif do_translate:
@@ -5647,6 +6890,69 @@ in der Info-Zeile vermerkt.
                     extra += f" (Format aus Bild {ar_from_image})"
                 used.append(f"{w}x{hh}{extra}")
 
+    def _file_suffix(self, where: str, base: str = "") -> str:
+        """v0.20.0: the addition to the file names of the instance Alpaka
+        calls where; "" without a name (one instance, no Alpaka) - then
+        nothing changes.
+
+        ComfyUI's save nodes take the highest number with the same
+        prefix in the output folder plus one and then write the file,
+        without any lock (folder_paths.get_save_image_path). Instances
+        that share their output folder (duplicated Comfy Desktop) can
+        take the same number when they save at almost the same moment:
+        both write the same file, and the pipe - which fetches results by
+        file name - gets a half-written file or the other one's image.
+
+        From the admin valve instance_file_suffix ("Name=addition, ...",
+        names as Alpaka shows them, upper/lower case and blanks do not
+        matter); without an entry the name itself in lower case. The
+        same addition for two names is ignored for both (file names do
+        not differ in case on Windows)."""
+        if not where:
+            return ""
+
+        def norm(name) -> str:
+            return " ".join(str(name).lower().split())
+
+        table: dict = {}
+        raw = str(getattr(self.valves, "instance_file_suffix", "") or "")
+        for part in re.split(r"[,;\n]+", raw):
+            name, sep, value = part.partition("=")
+            if sep and name.strip():
+                table[norm(name)] = _suffix_clean(value)
+        me = norm(where)
+        own = table.get(me, "")
+        if own and any(v.lower() == own.lower() for k, v in table.items() if k != me):
+            own = ""
+        return (
+            own
+            or _suffix_clean(_slug(where))
+            or _suffix_clean("p" + str(base).rsplit(":", 1)[-1])
+            or "instanz"
+        )
+
+    @staticmethod
+    def _with_file_suffix(wf: dict, suffix: str) -> dict:
+        """A copy of wf in which every text field "filename_prefix"
+        (SaveImage, SaveAudio*, SaveAnimated*, custom save nodes with
+        that field) ends with _<suffix>; wf itself if there is nothing
+        to change. A field that takes its value from another node (a
+        link) is left alone."""
+        if not suffix:
+            return wf
+        out = None
+        for nid, node in wf.items():
+            inputs = node.get("inputs") if isinstance(node, dict) else None
+            value = inputs.get("filename_prefix") if isinstance(inputs, dict) else None
+            if not isinstance(value, str):
+                continue
+            if out is None:
+                out = dict(wf)
+            # "folder/" names a folder only: the addition is the file name
+            joint = "" if (not value or value[-1] in "/\\") else "_"
+            out[nid] = {**node, "inputs": {**inputs, "filename_prefix": value + joint + suffix}}
+        return out if out is not None else wf
+
     async def _render_job(
         self,
         session,
@@ -5658,8 +6964,11 @@ in der Info-Zeile vermerkt.
         user_id,
         fetch_status: str = "Bilder werden abgeholt ...",
         audio: bool = False,
+        where: str = "",
     ) -> dict:
         """Submit one prepared workflow, wait for it, fetch the images.
+        base is the ComfyUI instance that renders; where (v0.20.0) is its
+        name for the status line, e.g. "RTX 5060 Ti".
         Shared by single image and series (v0.14.0). Never returns with a
         job still rendering: compute cap and connection errors withdraw it
         first (v0.13.3); the stop button raises CancelledError with the
@@ -5671,6 +6980,10 @@ in der Info-Zeile vermerkt.
                     (one line for series), detail (optional), notes
           "conn"  - ComfyUI unreachable: text, short, notes"""
         notes: list[str] = []
+        # v0.20.0: every instance writes under its own file names (see
+        # _file_suffix). wf stays untouched - a repeat on another
+        # instance gets that one's addition.
+        send_wf = self._with_file_suffix(wf, self._file_suffix(where, base))
         # prompt_id of a job ComfyUI has accepted but whose result has not
         # arrived yet - the connection-error handlers withdraw it (v0.13.3)
         open_job: Optional[str] = None
@@ -5689,38 +7002,54 @@ in der Info-Zeile vermerkt.
                 else:
                     await self._emit(emitter, f"{label} Auftrag geht raus ...")
 
-                async with session.post(f"{base}/prompt", json={"prompt": wf}) as resp:
-                    if resp.status != 200:
-                        detail = await resp.text()
-                        return {
-                            "kind": "error",
-                            "short": f"von ComfyUI abgelehnt (HTTP {resp.status})",
-                            "detail": _clip_middle(detail, 1200),
-                            "text": (
-                                f"ComfyUI hat den Auftrag abgelehnt (HTTP {resp.status}):\n\n"
-                                f"```\n{_clip_middle(detail)}\n```"
-                            ),
-                            "notes": notes,
-                        }
-                    submitted = await resp.json()
-                    prompt_id = submitted["prompt_id"]
-                    open_job = prompt_id  # v0.13.3: withdraw on connection loss
-                    node_errors = submitted.get("node_errors") or {}
-                    if node_errors and attempt == 1:
-                        problems = []
-                        for nid, err in node_errors.items():
-                            title = (wf.get(nid, {}).get("_meta") or {}).get("title", "")
-                            label_node = f"{nid} ({wf.get(nid, {}).get('class_type', '?')}"
-                            label_node += f", {title})" if title else ")"
-                            for detail in err.get("errors") or []:
-                                problems.append(
-                                    f"- {label_node}: {detail.get('message', '?')} "
-                                    f"{detail.get('details', '')}".rstrip()
-                                )
-                        notes.append(
-                            "ComfyUI hat Knoten beanstandet — der betroffene Zweig "
-                            "läuft nicht:\n" + "\n".join(problems)
+                # v0.20.0: the submission runs shielded. A stop in exactly
+                # this moment used to leave a job behind that ComfyUI had
+                # already taken - it kept rendering without a GPU slot.
+                # Now its answer is awaited briefly and the job withdrawn.
+                post = asyncio.ensure_future(self._submit_job(session, base, send_wf))
+                try:
+                    http_status, submitted, detail = await asyncio.shield(post)
+                except asyncio.CancelledError as e:
+                    try:
+                        st_late, sub_late, _d = await asyncio.wait_for(
+                            asyncio.shield(post), 10
                         )
+                        if st_late == 200 and (sub_late or {}).get("prompt_id"):
+                            e.comfy_note = await asyncio.shield(
+                                self._abort_job(base, sub_late["prompt_id"])
+                            )
+                    except BaseException:
+                        post.cancel()
+                    raise
+                if http_status != 200:
+                    return {
+                        "kind": "error",
+                        "short": f"von ComfyUI abgelehnt (HTTP {http_status})",
+                        "detail": _clip_middle(detail, 1200),
+                        "text": (
+                            f"ComfyUI hat den Auftrag abgelehnt (HTTP {http_status}):\n\n"
+                            f"```\n{_clip_middle(detail)}\n```"
+                        ),
+                        "notes": notes,
+                    }
+                prompt_id = submitted["prompt_id"]
+                open_job = prompt_id  # v0.13.3: withdraw on connection loss
+                node_errors = submitted.get("node_errors") or {}
+                if node_errors and attempt == 1:
+                    problems = []
+                    for nid, err in node_errors.items():
+                        title = (wf.get(nid, {}).get("_meta") or {}).get("title", "")
+                        label_node = f"{nid} ({wf.get(nid, {}).get('class_type', '?')}"
+                        label_node += f", {title})" if title else ")"
+                        for detail in err.get("errors") or []:
+                            problems.append(
+                                f"- {label_node}: {detail.get('message', '?')} "
+                                f"{detail.get('details', '')}".rstrip()
+                            )
+                    notes.append(
+                        "ComfyUI hat Knoten beanstandet — der betroffene Zweig "
+                        "läuft nicht:\n" + "\n".join(problems)
+                    )
 
                 history = None
                 started = time.monotonic()
@@ -5743,6 +7072,8 @@ in der Info-Zeile vermerkt.
                             text = f"{label} wartet, Position {position} in der Warteschlange"
                         else:
                             suffix = " (2. Versuch)" if attempt > 1 else ""
+                            if where:
+                                suffix += f" auf {where}"
                             text = f"{label} rechnet{suffix} ... ({int(elapsed)} s)"
                         await self._emit(emitter, text)
                         await asyncio.sleep(1.5)
@@ -5762,6 +7093,7 @@ in der Info-Zeile vermerkt.
                     open_job = None
                     return {
                         "kind": "error",
+                        "noretry": True,  # v0.20.0: no second try elsewhere
                         "short": f"Zeitüberschreitung ({note})",
                         "text": (
                             "**Zeitüberschreitung:** ComfyUI hat den Auftrag nicht "
@@ -6025,24 +7357,24 @@ in der Info-Zeile vermerkt.
         )
 
     async def _multi_render(self, r: dict):
-        """The rendering generator for several input images: ONE GPU slot,
-        translation once, then one job per image, one after another (the
-        compute cap counts per job from submission, so queueing all at
-        once would eat it up). Every result is yielded as soon as it is
+        """The rendering generator for several input images: translation
+        once, then one job per image (the compute cap counts per job from
+        submission, so queueing all at once would eat it up). Every
+        result is yielded in the order of the images as soon as it is
         there. Owns slot release and the closing status line, like
-        _series_render."""
+        _series_render.
+
+        v0.20.0: the jobs run through a _SlotPool - one GPU slot per
+        reachable ComfyUI instance, the jobs spread over them. With one
+        instance: one slot, strictly one after another, as before."""
         emitter = r["emitter"]
         h = r["h"]
         items = r["items"]
         total = len(items)
         user_valves = r["user_valves"]
         name = r["name"]
-        base = self.valves.comfy_url.rstrip("/")
         used = list(r["used"])
         started = time.monotonic()
-        slot_id = None
-        hb_task = None
-        state = {"lost": False}
         ok_count = 0
         image_count = 0
         failed: list[int] = []
@@ -6050,114 +7382,148 @@ in der Info-Zeile vermerkt.
         streak = 0
         end_reason = None
         cancelled = False
-        abort_note = None
         slider: dict = {"cols": self._slider_columns(user_valves)}
         slider_size = self._slider_settings(user_valves)
+        pool = _SlotPool(
+            self,
+            emitter,
+            f"{name} ({total} Bilder)",
+            r["slot_tag"],
+            name,
+            r.get("comfy"),
+            total,
+        )
         try:
-            if self.valves.use_alpaka_proxy:
-                slot_id, slot_err = await self._acquire_slot(
-                    emitter, f"{name} ({total} Bilder)", r["slot_tag"], status_label=name
-                )
-                if slot_err:
-                    end_reason = "kein GPU-Slot"
-                    yield self._slot_error_text(slot_err)
-                    return
-                hb_task = asyncio.create_task(self._heartbeat_loop(slot_id, state))
+            slot_err = await pool.open()
+            if slot_err:
+                end_reason = "kein GPU-Slot"
+                yield self._slot_error_text(slot_err)
+                return
 
             timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                wf = r["wf"]
-                final_prompt = await self._translate_step(
-                    session,
-                    r["prompt"],
-                    r["flags"],
-                    wf,
-                    h,
-                    user_valves,
-                    slot_id,
-                    used,
-                    emitter,
-                )
-                triggers = self._active_triggers(wf, h, r["flags"], used)
-                if triggers:
-                    final_prompt = final_prompt.rstrip(" ,.") + ", " + ", ".join(triggers)
-                used.append(f"Prompt: {final_prompt}")
+                try:
+                    wf = r["wf"]
+                    final_prompt = await self._translate_step(
+                        session,
+                        r["prompt"],
+                        r["flags"],
+                        wf,
+                        h,
+                        user_valves,
+                        pool.slot_id,
+                        used,
+                        emitter,
+                    )
+                    triggers = self._active_triggers(wf, h, r["flags"], used)
+                    if triggers:
+                        final_prompt = (
+                            final_prompt.rstrip(" ,.") + ", " + ", ".join(triggers)
+                        )
+                    used.append(f"Prompt: {final_prompt}")
 
-                for i, item in enumerate(items, start=1):
-                    head = f"**Bild {i}/{total}**"
-                    if item["error"]:
-                        res = {"kind": "error", "short": item["error"], "notes": []}
-                    else:
-                        wf_i = copy.deepcopy(wf)
-                        self._set(wf_i, h["prompt"], final_prompt)
-                        self._set(wf_i, h["image"], item["ref"])
-                        seed = (
-                            r["seed_fixed"]
-                            if r["seed_fixed"] >= 0
-                            else random.randint(0, 2**53)
-                        )
-                        has_seed = self._set(wf_i, h.get("seed"), seed)
-                        res_notes: list[str] = []
-                        self._apply_resolution(
-                            wf_i,
-                            h,
-                            item["ratio"],
-                            r["megapixels"],
-                            item["ar_label"],
-                            res_notes,
-                        )
-                        label = f"{name}: Bild {i}/{total}"
-                        res = await self._render_job(
-                            session,
-                            base,
-                            wf_i,
-                            h,
-                            label,
-                            emitter,
-                            r["user_id"],
-                            fetch_status=f"{label} wird abgeholt ...",
-                        )
-                    finished = i
-                    if res["kind"] == "ok":
-                        ok_count += 1
-                        image_count += len(res["blocks"])
-                        streak = 0
-                        block = head + "\n\n" + self._compare_block(
-                            item.get("original", ""),
-                            res["blocks"],
-                            getattr(user_valves, "compare_side_by_side", True),
-                        )
-                        await self._slider_add(
-                            slider,
-                            emitter,
-                            slider_size,
-                            f"Bild {i}/{total}",
-                            item.get("raw"),
-                            res.get("images_raw") or [],
-                        )
-                        if res["refined"]:
-                            block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
-                        if user_valves.show_prompt:
-                            line = [f"Bild: {item['ref']}"]
-                            if has_seed:
-                                line.append(f"Seed {seed}")
-                            line += res_notes + item["notes"] + res["notes"]
-                            block += "\n\n*" + " · ".join(line) + "*"
+                    def job(i: int, item: dict):
+                        async def run(w: dict) -> dict:
+                            if item["error"]:
+                                # the upload failed: nothing to render,
+                                # and nothing another instance could fix
+                                return {
+                                    "kind": "error",
+                                    "short": item["error"],
+                                    "notes": [],
+                                    "noretry": True,
+                                }
+                            wf_i = copy.deepcopy(wf)
+                            self._set(wf_i, h["prompt"], final_prompt)
+                            self._set(wf_i, h["image"], item["ref"])
+                            seed = (
+                                r["seed_fixed"]
+                                if r["seed_fixed"] >= 0
+                                else random.randint(0, 2**53)
+                            )
+                            has_seed = self._set(wf_i, h.get("seed"), seed)
+                            res_notes: list[str] = []
+                            self._apply_resolution(
+                                wf_i,
+                                h,
+                                item["ratio"],
+                                r["megapixels"],
+                                item["ar_label"],
+                                res_notes,
+                            )
+                            label = f"{name}: Bild {i}/{total}"
+                            res = await self._render_job(
+                                session,
+                                w["base"],
+                                wf_i,
+                                h,
+                                label,
+                                w["emit"],
+                                r["user_id"],
+                                fetch_status=f"{label} wird abgeholt ...",
+                                where=pool.where(w),
+                            )
+                            res["seed"] = seed if has_seed else None
+                            res["res_notes"] = res_notes
+                            return res
+
+                        return run
+
+                    pool.start([job(i, item) for i, item in enumerate(items, start=1)])
+                    for i, item in enumerate(items, start=1):
+                        head = f"**Bild {i}/{total}**"
+                        res = await pool.result(i - 1)
+                        finished = i
+                        if res["kind"] == "ok":
+                            ok_count += 1
+                            image_count += len(res["blocks"])
+                            streak = 0
+                            block = head + "\n\n" + self._compare_block(
+                                item.get("original", ""),
+                                res["blocks"],
+                                getattr(user_valves, "compare_side_by_side", True),
+                            )
+                            await self._slider_add(
+                                slider,
+                                emitter,
+                                slider_size,
+                                f"Bild {i}/{total}",
+                                item.get("raw"),
+                                res.get("images_raw") or [],
+                            )
+                            if res["refined"]:
+                                block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
+                            if user_valves.show_prompt:
+                                line = [f"Bild: {item['ref']}"]
+                                if res.get("seed") is not None:
+                                    line.append(f"Seed {res['seed']}")
+                                line += (
+                                    res.get("res_notes", []) + item["notes"] + res["notes"]
+                                )
+                                if res.get("where"):
+                                    line.append(f"gerechnet auf {res['where']}")
+                                block += "\n\n*" + " · ".join(line) + "*"
+                            yield block + "\n\n"
+                            continue
+
+                        failed.append(i)
+                        streak += 1
+                        block = f"{head} · fehlgeschlagen – {res['short']}"
+                        if res.get("where"):
+                            block += f" · {res['where']}"
+                        if res.get("detail"):
+                            block += f"\n\n```\n{res['detail']}\n```"
                         yield block + "\n\n"
-                        continue
-
-                    failed.append(i)
-                    streak += 1
-                    block = f"{head} · fehlgeschlagen – {res['short']}"
-                    if res.get("detail"):
-                        block += f"\n\n```\n{res['detail']}\n```"
-                    yield block + "\n\n"
-                    if res["kind"] == "conn":
-                        end_reason = "ComfyUI nicht erreichbar"
-                        break
-                    if streak >= SERIES_FAIL_STREAK:
-                        end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
-                        break
+                        if res["kind"] == "conn":
+                            end_reason = "ComfyUI nicht erreichbar"
+                            break
+                        if streak >= SERIES_FAIL_STREAK:
+                            end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
+                            break
+                finally:
+                    # stop whatever still runs (early end, stop button)
+                    # while the connection is still open
+                    await asyncio.shield(pool.close())
 
             elapsed = _duration(time.monotonic() - started)
             done_text = f"{ok_count} von {total} Bildern"
@@ -6177,11 +7543,14 @@ in der Info-Zeile vermerkt.
                         + ")"
                     )
                 summary += f" · {elapsed}"
+            if pool.share_text():
+                summary += f" · {pool.share_text()}"
             if r.get("defaults_note"):
                 used.append(r["defaults_note"])
             if slider.get("note"):
                 used.append(slider["note"])
-            if state.get("lost"):
+            used.extend(pool.notes)
+            if pool.lost:
                 used.append(
                     "Hinweis: die GPU-Slot-Lease war zwischenzeitlich verfallen "
                     "(Alpaka neu gestartet?) — die Aufträge liefen trotzdem weiter"
@@ -6189,25 +7558,24 @@ in der Info-Zeile vermerkt.
             out = "---\n\n" + summary
             if user_valves.show_prompt and used:
                 out += "\n\n*" + " · ".join(used) + "*"
+            elif pool.notes:
+                # v0.20.0: a card that dropped out is always worth a line
+                out += "\n\n*" + " · ".join(pool.notes) + "*"
             yield out
-        except asyncio.CancelledError as e:
+        except asyncio.CancelledError:
             cancelled = True
-            abort_note = getattr(e, "comfy_note", None)
             raise
         except GeneratorExit:
             # The consumer went away (e.g. connection closed)
             cancelled = True
             raise
         finally:
-            if hb_task is not None:
-                hb_task.cancel()
-            if slot_id:
-                # shield: the release must go through even on a second stop
-                await asyncio.shield(self._release_slot(slot_id))
+            # shield: slots are released even on a second stop
+            await asyncio.shield(pool.close())
             if cancelled:
                 text = f"Abgebrochen nach Bild {finished}/{total}"
-                if abort_note:
-                    text += f" — {abort_note}"
+                if pool.abort_note:
+                    text += f" — {pool.abort_note}"
             elif end_reason:
                 text = f"Abgebrochen nach Bild {finished}/{total} — {end_reason}"
             else:
@@ -6512,7 +7880,10 @@ in der Info-Zeile vermerkt.
                 }
             )
 
-        base = self.valves.comfy_url.rstrip("/")
+        comfy = await self._comfy_overview()  # v0.20.0
+        base = comfy["base"]
+        if comfy["note"]:
+            used.append(comfy["note"])
         try:
             timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -6611,6 +7982,7 @@ in der Info-Zeile vermerkt.
                 "prompt": prompt,
                 "msg_flags": msg_flags,
                 "used": used,
+                "comfy": comfy,
                 "slot_tag": str(
                     (__metadata__ or {}).get("chat_id")
                     or f"comfy-{random.randint(10000, 99999)}"
@@ -6619,12 +7991,18 @@ in der Info-Zeile vermerkt.
         )
 
     async def _editserie_render(self, r: dict):
-        """The rendering generator of an edit series: ONE GPU slot, the
-        typed text translated once, then image 1 through every editor,
-        image 2 and so on. Per image a table "Editor | Original |
-        Ergebnis", streamed row by row. An editor that failed
-        EDIT_SERIES_SKIP_AFTER times is skipped from then on; after
-        SERIES_FAIL_STREAK failures in a row the series ends."""
+        """The rendering generator of an edit series: the typed text
+        translated once, then image 1 through every editor, image 2 and
+        so on. Per image a table "Editor | Original | Ergebnis", streamed
+        row by row. An editor that failed EDIT_SERIES_SKIP_AFTER times is
+        skipped from then on; after SERIES_FAIL_STREAK failures in a row
+        the series ends.
+
+        v0.20.0: the jobs run through a _SlotPool - one GPU slot per
+        reachable ComfyUI instance. The rows still appear in the order
+        above. Whether an editor is skipped is decided when its job is
+        about to start, from the failures known by then; with several
+        instances one more job of a failing editor may therefore run."""
         emitter = r["emitter"]
         editors = r["editors"]
         items = r["items"]
@@ -6632,13 +8010,9 @@ in der Info-Zeile vermerkt.
         n_img = len(items)
         n_ed = len(editors)
         jobs = n_img * n_ed
-        base = self.valves.comfy_url.rstrip("/")
         used = list(r["used"])
         side = getattr(user_valves, "compare_side_by_side", True)
         started = time.monotonic()
-        slot_id = None
-        hb_task = None
-        state = {"lost": False}
         ok_count = 0
         image_count = 0
         done_jobs = 0
@@ -6648,104 +8022,82 @@ in der Info-Zeile vermerkt.
         streak = 0
         end_reason = None
         cancelled = False
-        abort_note = None
         slider: dict = {"cols": self._slider_columns(user_valves)}
         slider_size = self._slider_settings(user_valves)
+        pool = _SlotPool(
+            self,
+            emitter,
+            f"Editserie ({jobs} Aufträge)",
+            r["slot_tag"],
+            "Editserie",
+            r.get("comfy"),
+            jobs,
+        )
         try:
-            if self.valves.use_alpaka_proxy:
-                slot_id, slot_err = await self._acquire_slot(
-                    emitter,
-                    f"Editserie ({jobs} Aufträge)",
-                    r["slot_tag"],
-                    status_label="Editserie",
-                )
-                if slot_err:
-                    end_reason = "kein GPU-Slot"
-                    yield self._slot_error_text(slot_err)
-                    return
-                hb_task = asyncio.create_task(self._heartbeat_loop(slot_id, state))
+            slot_err = await pool.open()
+            if slot_err:
+                end_reason = "kein GPU-Slot"
+                yield self._slot_error_text(slot_err)
+                return
 
             timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                # Only the typed text is translated (the system prompts are
-                # English already), once for all editors
-                typed = r["prompt"]
-                if typed:
-                    neg_h: dict = {}
-                    typed = await self._translate_step(
-                        session,
-                        typed,
-                        {k: v for k, v in r["msg_flags"].items() if k != "no"},
-                        {},
-                        neg_h,
-                        user_valves,
-                        slot_id,
-                        used,
-                        emitter,
-                    )
-                    used.append(f"Text: {typed}")
-                    do_translate = user_valves.translate
-                    if "translate" in r["msg_flags"]:
-                        do_translate = self._coerce(r["msg_flags"]["translate"], True)
-                    neg = str(r["msg_flags"].get("no") or "").strip()
-                    if neg and do_translate and self.valves.translate_model:
-                        neg_en, neg_err = await self._translate(session, neg, slot_id)
-                        if neg_en and not neg_err:
-                            for ed in editors:
-                                if ed["h"].get("negative") and ed["flags"].get("no") == neg:
-                                    self._set(ed["wf"], ed["h"]["negative"], neg_en)
-                for ed in editors:
-                    system = ed["system"].rstrip(" ,.")
-                    if system and typed:
-                        final = f"{system}, {typed}"
-                    else:
-                        final = system or typed
-                    ed_notes: list[str] = []
-                    triggers = self._active_triggers(ed["wf"], ed["h"], ed["flags"], ed_notes)
-                    if triggers:
-                        final = (final.rstrip(" ,.") + ", " if final else "") + ", ".join(
-                            triggers
+                try:
+                    # Only the typed text is translated (the system prompts
+                    # are English already), once for all editors
+                    typed = r["prompt"]
+                    if typed:
+                        neg_h: dict = {}
+                        typed = await self._translate_step(
+                            session,
+                            typed,
+                            {k: v for k, v in r["msg_flags"].items() if k != "no"},
+                            {},
+                            neg_h,
+                            user_valves,
+                            pool.slot_id,
+                            used,
+                            emitter,
                         )
-                    if not final:
-                        ed_notes.append("leerer Prompt (weder Systemprompt noch Text)")
-                    ed["prompt"] = final
-                    ed["notes"] = ed["notes"] + ed_notes
+                        used.append(f"Text: {typed}")
+                        do_translate = user_valves.translate
+                        if "translate" in r["msg_flags"]:
+                            do_translate = self._coerce(r["msg_flags"]["translate"], True)
+                        neg = str(r["msg_flags"].get("no") or "").strip()
+                        if neg and do_translate and self.valves.translate_model:
+                            neg_en, neg_err = await self._translate(
+                                session, neg, pool.slot_id, used
+                            )
+                            if neg_en and not neg_err:
+                                for ed in editors:
+                                    if (
+                                        ed["h"].get("negative")
+                                        and ed["flags"].get("no") == neg
+                                    ):
+                                        self._set(ed["wf"], ed["h"]["negative"], neg_en)
+                    for ed in editors:
+                        system = ed["system"].rstrip(" ,.")
+                        if system and typed:
+                            final = f"{system}, {typed}"
+                        else:
+                            final = system or typed
+                        ed_notes: list[str] = []
+                        triggers = self._active_triggers(
+                            ed["wf"], ed["h"], ed["flags"], ed_notes
+                        )
+                        if triggers:
+                            final = (
+                                final.rstrip(" ,.") + ", " if final else ""
+                            ) + ", ".join(triggers)
+                        if not final:
+                            ed_notes.append("leerer Prompt (weder Systemprompt noch Text)")
+                        ed["prompt"] = final
+                        ed["notes"] = ed["notes"] + ed_notes
 
-                for i, item in enumerate(items, start=1):
-                    if item["error"]:
-                        # upload failed: one failure for the whole image
-                        failed.append(f"Bild {i}")
-                        done_jobs += n_ed
-                        streak += 1
-                        yield f"**Bild {i}/{n_img}** · fehlgeschlagen – {item['error']}\n\n"
-                        if streak >= SERIES_FAIL_STREAK:
-                            end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
-                            break
-                        continue
-                    head = f"**Bild {i}/{n_img}**\n\n"
-                    original = item.get("original", "")
-                    if side:
-                        if original:
-                            head += "| Editor | Original | Ergebnis |\n|---|---|---|\n"
-                        else:
-                            head += "| Editor | Ergebnis |\n|---|---|\n"
-                    elif original:
-                        head += "*Original*\n\n" + original + "\n\n"
-                    yield head
-                    info_lines: list[str] = []
-                    for k, ed in enumerate(editors):
-                        name = self._cell(ed["label"])
-                        if ed["fails"] >= EDIT_SERIES_SKIP_AFTER:
-                            skipped += 1
-                            done_jobs += 1
-                            text = f"übersprungen ({ed['fails']}× fehlgeschlagen)"
-                            if side:
-                                cells = f"| {original} | {text} |" if original else f"| {text} |"
-                                yield f"| {name} {cells}\n"
-                            else:
-                                yield f"*{name}* · {text}\n\n"
-                            continue
-                        else:
+                    def job(i: int, item: dict, k: int, ed: dict):
+                        async def run(w: dict) -> dict:
+                            if ed["fails"] >= EDIT_SERIES_SKIP_AFTER:
+                                return {"kind": "skipped", "fails": ed["fails"], "notes": []}
                             wf_k = copy.deepcopy(ed["wf"])
                             h = ed["h"]
                             self._set(wf_k, h["prompt"], ed["prompt"])
@@ -6764,72 +8116,164 @@ in der Info-Zeile vermerkt.
                             label = f"Bild {i}/{n_img} · {ed['label']} ({k + 1}/{n_ed})"
                             res = await self._render_job(
                                 session,
-                                base,
+                                w["base"],
                                 wf_k,
                                 h,
                                 label,
-                                emitter,
+                                w["emit"],
                                 r["user_id"],
                                 fetch_status=f"{label} wird abgeholt ...",
+                                where=pool.where(w),
                             )
-                        done_jobs += 1
-                        if res["kind"] == "ok":
-                            ok_count += 1
-                            image_count += len(res["blocks"])
-                            streak = 0
-                            if side and all("\n" not in b for b in res["blocks"]):
-                                rows = ""
-                                for b in res["blocks"] or ["(kein Bild)"]:
-                                    cells = f"| {original} | {b} |" if original else f"| {b} |"
-                                    rows += f"| {name} {cells}\n"
-                                yield rows
-                            else:
-                                yield f"*{name}*\n\n" + "\n\n".join(res["blocks"]) + "\n\n"
-                            await self._slider_add(
-                                slider,
-                                emitter,
-                                slider_size,
-                                f"Bild {i}/{n_img} · {ed['label']}",
-                                item.get("raw"),
-                                res.get("images_raw") or [],
-                            )
-                            if res["refined"]:
-                                info_lines.append(
-                                    f"{ed['label']} – verwendeter Prompt: {res['refined']}"
-                                )
-                            if user_valves.show_prompt:
-                                line = [ed["label"]]
-                                if has_seed:
-                                    line.append(f"Seed {seed}")
-                                line += res_notes + ar_notes + res["notes"]
-                                info_lines.append(" · ".join(line))
-                            continue
+                            res["seed"] = seed if has_seed else None
+                            res["res_notes"] = res_notes + ar_notes
+                            return res
 
-                        failed.append(f"Bild {i} · {ed['label']}")
-                        ed["fails"] += 1
-                        streak += 1
-                        text = f"fehlgeschlagen – {self._cell(res['short'])}"
+                        return run
+
+                    # one job per image and editor; images whose upload
+                    # failed have none
+                    index: dict = {}
+                    owners: list = []
+                    runs: list = []
+                    for i, item in enumerate(items, start=1):
+                        if item["error"]:
+                            continue
+                        for k, ed in enumerate(editors):
+                            index[(i, k)] = len(runs)
+                            owners.append(ed)
+                            runs.append(job(i, item, k, ed))
+
+                    def settled(idx: int, res: dict):
+                        # counted as soon as a job is settled, so that the
+                        # next job of this editor sees it when it starts
+                        if res.get("kind") not in ("ok", "skipped"):
+                            owners[idx]["fails"] += 1
+
+                    pool.start(runs, settled)
+
+                    for i, item in enumerate(items, start=1):
+                        if item["error"]:
+                            # upload failed: one failure for the whole image
+                            failed.append(f"Bild {i}")
+                            done_jobs += n_ed
+                            streak += 1
+                            yield f"**Bild {i}/{n_img}** · fehlgeschlagen – {item['error']}\n\n"
+                            if streak >= SERIES_FAIL_STREAK:
+                                end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
+                                break
+                            continue
+                        head = f"**Bild {i}/{n_img}**\n\n"
+                        original = item.get("original", "")
+                        # v0.20.0: image cells start with a text line
+                        # (CELL_TOP); with an original column both image
+                        # columns end with the spacer (CELL_SPACER)
+                        orig_cell = CELL_TOP + original + CELL_SPACER if original else ""
+                        spacer = CELL_SPACER if original else ""
                         if side:
-                            cells = f"| {original} | {text} |" if original else f"| {text} |"
-                            yield f"| {name} {cells}\n"
-                        else:
-                            yield f"*{name}* · {text}\n\n"
-                        if res.get("detail"):
-                            details.append(
-                                f"Bild {i} · {ed['label']}:\n```\n{res['detail']}\n```"
-                            )
-                        if res["kind"] == "conn":
-                            end_reason = "ComfyUI nicht erreichbar"
+                            if original:
+                                head += "| Editor | Original | Ergebnis |\n|---|---|---|\n"
+                            else:
+                                head += "| Editor | Ergebnis |\n|---|---|\n"
+                        elif original:
+                            head += "*Original*\n\n" + original + "\n\n"
+                        yield head
+                        info_lines: list[str] = []
+                        for k, ed in enumerate(editors):
+                            name = self._cell(ed["label"])
+                            res = await pool.result(index[(i, k)])
+                            done_jobs += 1
+                            if res["kind"] == "skipped":
+                                skipped += 1
+                                text = f"übersprungen ({res['fails']}× fehlgeschlagen)"
+                                if side:
+                                    cells = (
+                                        f"| {orig_cell} | {text}{spacer} |"
+                                        if original
+                                        else f"| {text} |"
+                                    )
+                                    yield f"| {name} {cells}\n"
+                                else:
+                                    yield f"*{name}* · {text}\n\n"
+                                continue
+                            if res["kind"] == "ok":
+                                ok_count += 1
+                                image_count += len(res["blocks"])
+                                streak = 0
+                                if side and all("\n" not in b for b in res["blocks"]):
+                                    rows = ""
+                                    for b in res["blocks"] or ["(kein Bild)"]:
+                                        if b.startswith("!["):
+                                            b = CELL_TOP + b
+                                        cells = (
+                                            f"| {orig_cell} | {b}{spacer} |"
+                                            if original
+                                            else f"| {b} |"
+                                        )
+                                        rows += f"| {name} {cells}\n"
+                                    yield rows
+                                else:
+                                    yield (
+                                        f"*{name}*\n\n"
+                                        + "\n\n".join(res["blocks"])
+                                        + "\n\n"
+                                    )
+                                await self._slider_add(
+                                    slider,
+                                    emitter,
+                                    slider_size,
+                                    f"Bild {i}/{n_img} · {ed['label']}",
+                                    item.get("raw"),
+                                    res.get("images_raw") or [],
+                                )
+                                if res["refined"]:
+                                    info_lines.append(
+                                        f"{ed['label']} – verwendeter Prompt: {res['refined']}"
+                                    )
+                                if user_valves.show_prompt:
+                                    line = [ed["label"]]
+                                    if res.get("seed") is not None:
+                                        line.append(f"Seed {res['seed']}")
+                                    line += res.get("res_notes", []) + res["notes"]
+                                    if res.get("where"):
+                                        line.append(f"gerechnet auf {res['where']}")
+                                    info_lines.append(" · ".join(line))
+                                continue
+
+                            failed.append(f"Bild {i} · {ed['label']}")
+                            streak += 1
+                            text = f"fehlgeschlagen – {self._cell(res['short'])}"
+                            if res.get("where"):
+                                text += f" · {self._cell(res['where'])}"
+                            if side:
+                                cells = (
+                                    f"| {orig_cell} | {text}{spacer} |"
+                                    if original
+                                    else f"| {text} |"
+                                )
+                                yield f"| {name} {cells}\n"
+                            else:
+                                yield f"*{name}* · {text}\n\n"
+                            if res.get("detail"):
+                                details.append(
+                                    f"Bild {i} · {ed['label']}:\n```\n{res['detail']}\n```"
+                                )
+                            if res["kind"] == "conn":
+                                end_reason = "ComfyUI nicht erreichbar"
+                                break
+                            if streak >= SERIES_FAIL_STREAK:
+                                end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
+                                break
+                        tail = "\n"
+                        if info_lines:
+                            tail += "\n" + "\n\n".join(f"*{t}*" for t in info_lines) + "\n"
+                        yield tail + "\n"
+                        if end_reason:
                             break
-                        if streak >= SERIES_FAIL_STREAK:
-                            end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
-                            break
-                    tail = "\n"
-                    if info_lines:
-                        tail += "\n" + "\n\n".join(f"*{t}*" for t in info_lines) + "\n"
-                    yield tail + "\n"
-                    if end_reason:
-                        break
+                finally:
+                    # stop whatever still runs (early end, stop button)
+                    # while the connection is still open
+                    await asyncio.shield(pool.close())
 
             elapsed = _duration(time.monotonic() - started)
             done_text = (
@@ -6851,9 +8295,12 @@ in der Info-Zeile vermerkt.
                 if skipped:
                     summary += f" · {skipped} übersprungen"
                 summary += f" · {elapsed}"
+            if pool.share_text():
+                summary += f" · {pool.share_text()}"
             if slider.get("note"):
                 used.append(slider["note"])
-            if state.get("lost"):
+            used.extend(pool.notes)
+            if pool.lost:
                 used.append(
                     "Hinweis: die GPU-Slot-Lease war zwischenzeitlich verfallen "
                     "(Alpaka neu gestartet?) — die Aufträge liefen trotzdem weiter"
@@ -6876,23 +8323,23 @@ in der Info-Zeile vermerkt.
                     used.append(" · ".join(parts))
                 if used:
                     out += "\n\n" + "\n\n".join(f"*{u}*" for u in used)
+            elif pool.notes:
+                # v0.20.0: a card that dropped out is always worth a line
+                out += "\n\n" + "\n\n".join(f"*{u}*" for u in pool.notes)
             yield out
-        except asyncio.CancelledError as e:
+        except asyncio.CancelledError:
             cancelled = True
-            abort_note = getattr(e, "comfy_note", None)
             raise
         except GeneratorExit:
             cancelled = True
             raise
         finally:
-            if hb_task is not None:
-                hb_task.cancel()
-            if slot_id:
-                await asyncio.shield(self._release_slot(slot_id))
+            # shield: slots are released even on a second stop
+            await asyncio.shield(pool.close())
             if cancelled:
                 text = f"Abgebrochen nach Auftrag {done_jobs}/{jobs}"
-                if abort_note:
-                    text += f" — {abort_note}"
+                if pool.abort_note:
+                    text += f" — {pool.abort_note}"
             elif end_reason:
                 text = f"Abgebrochen nach Auftrag {done_jobs}/{jobs} — {end_reason}"
             else:
@@ -7076,7 +8523,7 @@ in der Info-Zeile vermerkt.
         valve > the LLM per prompt > workflow file. A fixed format is named
         once in the list header and the LLM is not asked for one."""
         notes: list[str] = []
-        base = self.valves.comfy_url.rstrip("/")
+        base = (await self._comfy_overview())["base"]
         options_full: list[str] = []
         short_to_full: dict = {}
         if h.get("resolution"):
@@ -7517,38 +8964,36 @@ in der Info-Zeile vermerkt.
             base[ALPAKA_TAG_FIELD] = queue_tag
         if v.series_num_ctx and v.series_num_ctx > 0:
             base["options"] = {"num_ctx": int(v.series_num_ctx)}
-        # Same order as the translation: thinking off, then without the
-        # think field (models without thinking answer that with an error),
-        # then the instruction inside the prompt instead of the system role.
-        attempts = [
-            {**base, "prompt": user_text, "system": system_text, "think": False},
-            {**base, "prompt": user_text, "system": system_text},
-            {**base, "prompt": f"{system_text}\n\n{user_text}"},
-        ]
+        # Thinking stays off, as in the translation; what happens when an
+        # attempt fails: see _LlmAttempts (v0.20.0).
+        plan = _LlmAttempts("an das Prompt-Modell", "das Prompt-Modell")
         # No read timeout: without a slot the request waits in Alpaka's
         # queue, and nothing arrives until it is dispatched. The stop
         # button closes the connection.
         timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=None)
-        last_err = None
         truncated_text = (
             "**Antwort abgeschnitten** – das Prompt-Modell hat vor dem Ende aufgehört. "
             "Länge (`--words`) oder Anzahl verringern – oder die Admin-Valve "
             "`series_num_ctx` erhöhen."
         )
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            for payload in attempts:
+            for _ in range(6):  # the plan ends earlier, the bound is a safety net
+                payload = plan.payload(base, user_text, system_text)
+                label = plan.label("Serie")
+                if plan.round > 1:
+                    await self._emit(emitter, f"{label}: Prompts werden erstellt ...")
                 try:
                     text, done_reason, finished, err = await self._series_stream(
-                        session, url, payload, emitter, queue_tag
+                        session, url, payload, emitter, queue_tag, label
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    last_err = f"{type(e).__name__}: {e}"
-                    continue
+                    err = f"{type(e).__name__}: {e}".rstrip(": ")
                 if err:
-                    last_err = err
-                    continue
+                    if await plan.failed(err):
+                        continue
+                    break
                 if done_reason == "length":
                     return None, truncated_text, []
                 text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
@@ -7556,34 +9001,49 @@ in der Info-Zeile vermerkt.
                 if parse_err:
                     if not finished:
                         return None, truncated_text, []
-                    last_err = parse_err
-                    continue
-                return items, None, notes
+                    if plan.unusable(parse_err):
+                        continue
+                    break
+                return items, None, plan.notes + notes
+        last_err = _short_reason(plan.last_err or "unbekannter Fehler", 300)
+        again = f", auch nicht im {plan.round}. Anlauf" if plan.round > 1 else ""
         return (
             None,
-            f"**Prompt-Liste konnte nicht erzeugt werden** ({last_err}).\n\n"
+            f"**Prompt-Liste konnte nicht erzeugt werden**{again} ({last_err}).\n\n"
             f"Antwortet das Modell `{v.series_model.strip()}` unter `{v.ollama_url}`?",
             [],
         )
 
     async def _series_stream(
-        self, session, url: str, payload: dict, emitter, queue_tag: Optional[str] = None
+        self,
+        session,
+        url: str,
+        payload: dict,
+        emitter,
+        queue_tag: Optional[str] = None,
+        label: str = "Serie",
     ):
         """One streamed /api/generate call. Returns (text, done_reason,
         finished, error). The status line shows a rough word count every
         1.5 s (JSON keys count as words too - hence the '~').
         v0.16.1: with queue_tag, a ticker shows the Alpaka queue position
-        until the first word (or the thinking phase) arrives."""
+        until the first word (or the thinking phase) arrives.
+        v0.20.0: label starts every status line ("Serie", after a failed
+        attempt "Serie (2. Anlauf)")."""
         ticker = None
         if queue_tag:
-            ticker = asyncio.create_task(self._series_queue_ticker(queue_tag, emitter))
+            ticker = asyncio.create_task(
+                self._series_queue_ticker(queue_tag, emitter, label)
+            )
         try:
-            return await self._series_stream_inner(session, url, payload, emitter, ticker)
+            return await self._series_stream_inner(
+                session, url, payload, emitter, ticker, label
+            )
         finally:
             if ticker is not None:
                 ticker.cancel()
 
-    async def _series_queue_ticker(self, tag: str, emitter):
+    async def _series_queue_ticker(self, tag: str, emitter, label: str = "Serie"):
         """v0.16.1: poll /proxy/status and show the usual queue/phase
         text of the Ollama-Status filter for the list request. Runs until
         it is cancelled (first word, thinking, end of the request)."""
@@ -7595,7 +9055,7 @@ in der Info-Zeile vermerkt.
                     text = self._alpaka_wait_text(tag, st)
                     if text and text != last:
                         last = text
-                        await self._emit(emitter, f"Serie: {text}")
+                        await self._emit(emitter, f"{label}: {text}")
                 await asyncio.sleep(1.5)
         except asyncio.CancelledError:
             pass
@@ -7616,77 +9076,245 @@ in der Info-Zeile vermerkt.
         return None
 
     @staticmethod
+    def _alpaka_image_units(st: dict, ahead: list):
+        """Copy of Filter._image_units (Ollama-Status v0.15.0): the
+        image work in front of a request, in units.
+
+        Running: Alpaka v5.5+ lists ALL running image slots in "slots"
+        (one per ComfyUI instance); "inflight" names only the oldest.
+        Slots that share a tag belong to one request of the pipe. Such
+        a unit is a SERIES if it holds several slots or reports more
+        than one job (Alpaka v5.6+: jobs_total / jobs_done), otherwise
+        a single image job. Older proxies: at most one job, read from
+        inflight.
+        Waiting: queue entries with kind "image"; one that belongs to a
+        running series (its request for a further slot) is not counted
+        again, one with jobs_total > 1 is a waiting series.
+
+        Returns (run_img, run_series, wait_img, wait_series):
+        run_series is a list of (left, total), wait_series a list of
+        totals - None where the proxy or the pipe does not say."""
+
+        def number(value):
+            ok = isinstance(value, int) and not isinstance(value, bool)
+            return value if ok and value >= 0 else None
+
+        inflight = st.get("inflight") or {}
+        slots = st.get("slots")
+        run_img = 0
+        run_series: list = []
+        running_tags: set = set()
+        if isinstance(slots, list):
+            groups: dict = {}
+            for i, slot in enumerate(slots):
+                if not isinstance(slot, dict):
+                    continue
+                tag = slot.get("tag")
+                groups.setdefault(tag if tag else f"#{i}", []).append(slot)
+                if tag:
+                    running_tags.add(tag)
+            for members in groups.values():
+                totals = [number(m.get("jobs_total")) for m in members]
+                dones = [number(m.get("jobs_done")) for m in members]
+                totals = [t for t in totals if t is not None]
+                dones = [d for d in dones if d is not None]
+                total = max(totals) if totals else None
+                done = max(dones) if dones else None
+                if len(members) > 1 or (total or 0) > 1:
+                    left = total - done if (total is not None and done is not None) else None
+                    run_series.append((left, total))
+                else:
+                    run_img += 1
+        elif inflight.get("kind") == "image":
+            run_img = 1
+
+        wait_img = 0
+        wait_series: list = []
+        seen: set = set()
+        for q in ahead:
+            if q.get("kind") != "image":
+                continue
+            tag = q.get("tag")
+            if tag and (tag in running_tags or tag in seen):
+                continue  # a further slot for a unit already counted
+            if tag:
+                seen.add(tag)
+            total = number(q.get("jobs_total"))
+            if (total or 0) > 1:
+                wait_series.append(total)
+            else:
+                wait_img += 1
+        return run_img, run_series, wait_img, wait_series
+
+    @staticmethod
     def _alpaka_queue_text(mine: dict, st: dict) -> str:
-        """Copy of Filter._queue_text (Ollama-Status v0.13.2)."""
+        """Copy of Filter._queue_text (Ollama-Status v0.15.0)."""
         pos = int(mine.get("position") or 0)
         guaranteed = bool(mine.get("guaranteed"))
         inflight = st.get("inflight") or {}
         running_models = st.get("models") or {}
-        running = 1 if (inflight or running_models) else 0
         running_is_task = bool(inflight.get("task"))
+        # v0.13.1: split the entries ahead of ours into requests,
+        # helper tasks (queue[].task, proxy v4.7+) and image jobs
+        # (queue[].kind, proxy v5.3+).
         queue = st.get("queue") or []
         ahead = [q for q in queue if int(q.get("position") or 0) < pos]
-        wait_req = sum(1 for q in ahead if not q.get("task"))
-        wait_task = len(ahead) - wait_req
+        # v0.14.0: GPU slots of the ComfyUI pipe carry kind "image".
+        # v0.15.0: several of them can run at once, and the slots of
+        # one image series count as one unit (see _image_units).
+        run_img, run_series, wait_img, wait_series = Pipe._alpaka_image_units(st, ahead)
+        img_ahead = sum(1 for q in ahead if q.get("kind") == "image")
+        wait_task = sum(1 for q in ahead if q.get("task") and q.get("kind") != "image")
+        wait_req = len(ahead) - wait_task - img_ahead
+        # A request at Ollama: chat mode and image mode exclude each
+        # other, so this is 0 while image slots are running.
+        inflight_is_img = inflight.get("kind") == "image"
+        run_other = 1 if (not inflight_is_img and (inflight or running_models)) else 0
+        if run_img or run_series:
+            run_other = 0
+        running = run_other + run_img + len(run_series)
+        waiting_total = wait_req + wait_task + wait_img + len(wait_series)
 
-        if running == 0 and not ahead:
+        # v0.13.0: count the running ones too.
+        if running == 0 and waiting_total == 0:
             text = "Deine Anfrage ist als Nächstes dran"
             if guaranteed:
                 text += " (garantierter Platz)"
             return text + " ..."
 
-        def group(run_here: bool, wait: int, noun_sg: str, noun_pl: str):
+        def group(run_here: int, wait: int, noun_sg: str, noun_pl: str, masc: bool = False):
+            # masc: "der Bildauftrag" needs -er endings in the singular
             parts = []
             if run_here:
-                parts.append("1 laufende")
+                adj = "laufender" if (masc and run_here == 1) else "laufende"
+                parts.append(f"{run_here} {adj}")
             if wait:
-                parts.append(f"{wait} wartende")
+                adj = "wartender" if (masc and wait == 1) else "wartende"
+                parts.append(f"{wait} {adj}")
             if not parts:
                 return None
-            noun = noun_pl if (wait > 1) else noun_sg
+            # the noun follows the number right in front of it
+            noun = noun_pl if ((wait or run_here) > 1) else noun_sg
             return " und ".join(parts) + " " + noun
 
-        g_req = group(running and not running_is_task, wait_req, "Anfrage", "Anfragen")
-        g_task = group(
-            running and running_is_task, wait_task, "Hilfsaufgabe", "Hilfsaufgaben"
-        )
-        groups = [g for g in (g_req, g_task) if g]
-        if len(groups) > 1:
-            task_total = wait_task + (1 if running_is_task else 0)
-            bits = []
-            if running:
-                bits.append("1 laufend")
-            if wait_req + wait_task:
-                bits.append(f"{wait_req + wait_task} wartend")
-            text = (
-                f"Warteschlange: {', '.join(bits)} "
-                f"(davon {task_total} Hilfsaufgabe"
-                f"{'n' if task_total != 1 else ''})"
-            )
-        else:
-            tail = "vor deiner Anfrage" if groups[-1] is g_task else "vor deiner"
-            text = f"Warteschlange: noch {groups[0]} {tail}"
+        run_plain = run_other if not running_is_task else 0
+        run_task = run_other if running_is_task else 0
 
+        if run_series or wait_series:
+            # v0.15.0: an image series is in front of us. One part per
+            # kind, running before waiting; the series say how many
+            # images are still to come where Alpaka (v5.6+) knows it.
+            def bilder(n: int) -> str:
+                return f"{n} Bild" if n == 1 else f"{n} Bilder"
+
+            lefts = [left for left, _ in run_series]
+            only_one = len(run_series) == 1 and running == 1 and waiting_total == 0
+            parts = []
+            if len(run_series) == 1:
+                left, total = run_series[0]
+                detail = ""
+                if left is not None and left > 0:
+                    detail = (
+                        f" (noch {left} von {total} Bildern)"
+                        if only_one
+                        else f" (noch {bilder(left)})"
+                    )
+                elif left is None and total:
+                    detail = f" ({bilder(total)})"
+                parts.append(f"1 laufende Bildserie{detail}")
+            elif run_series:
+                detail = ""
+                if all(left is not None for left in lefts) and sum(lefts) > 0:
+                    detail = f" (noch {bilder(sum(lefts))})"
+                parts.append(f"{len(run_series)} laufende Bildserien{detail}")
+            for g in (
+                group(run_img, 0, "Bildauftrag", "Bildaufträge", masc=True),
+                group(run_plain, 0, "Anfrage", "Anfragen"),
+                group(run_task, 0, "Hilfsaufgabe", "Hilfsaufgaben"),
+                group(0, wait_req, "Anfrage", "Anfragen"),
+                group(0, wait_task, "Hilfsaufgabe", "Hilfsaufgaben"),
+                group(0, wait_img, "Bildauftrag", "Bildaufträge", masc=True),
+            ):
+                if g:
+                    parts.append(g)
+            if len(wait_series) == 1:
+                detail = f" ({bilder(wait_series[0])})" if wait_series[0] else ""
+                parts.append(f"1 wartende Bildserie{detail}")
+            elif wait_series:
+                detail = ""
+                if all(wait_series):
+                    detail = f" ({bilder(sum(wait_series))})"
+                parts.append(f"{len(wait_series)} wartende Bildserien{detail}")
+            if only_one:
+                text = (
+                    "Warteschlange: vor deiner Anfrage läuft noch eine Bildserie"
+                    + parts[0][len("1 laufende Bildserie"):]
+                )
+            else:
+                joined = parts[0] if len(parts) == 1 else (
+                    ", ".join(parts[:-1]) + " und " + parts[-1]
+                )
+                last = parts[-1]
+                tail = (
+                    "vor deiner"
+                    if last.endswith(("Anfrage", "Anfragen"))
+                    else "vor deiner Anfrage"
+                )
+                text = f"Warteschlange: {joined} {tail}"
+        else:
+            g_req = group(run_plain, wait_req, "Anfrage", "Anfragen")
+            g_task = group(run_task, wait_task, "Hilfsaufgabe", "Hilfsaufgaben")
+            g_img = group(run_img, wait_img, "Bildauftrag", "Bildaufträge", masc=True)
+            groups = [g for g in (g_req, g_task, g_img) if g]
+            if len(groups) > 1:
+                # v0.13.2: compact form once the groups mix
+                task_total = wait_task + run_task
+                img_total = wait_img + run_img
+                bits = []
+                if running:
+                    bits.append(f"{running} laufend")
+                if waiting_total:
+                    bits.append(f"{waiting_total} wartend")
+                davon = []
+                if task_total:
+                    davon.append(
+                        f"{task_total} Hilfsaufgabe{'n' if task_total != 1 else ''}"
+                    )
+                if img_total:
+                    davon.append(
+                        f"{img_total} Bildauftr" + ("äge" if img_total != 1 else "ag")
+                    )
+                text = f"Warteschlange: {', '.join(bits)}"
+                if davon:
+                    text += f" (davon {', '.join(davon)})"
+            else:
+                tail = "vor deiner" if groups[-1] is g_req else "vor deiner Anfrage"
+                text = f"Warteschlange: noch {groups[0]} {tail}"
+
+        # Suffix for the running one — exactly ONE of loading hint and
+        # helper-task plain text. v0.14.0: while the model is loading,
+        # the loading hint wins; once loaded, the plain text takes over
+        # (the v0.13.2 cap swallowed loading phases entirely).
         if running:
             task = inflight.get("task")
             entry = running_models.get(inflight.get("model")) if inflight else None
             if entry is None and running_models:
                 entry = next(iter(running_models.values()))
             loading = bool(entry) and entry.get("state") == "loading"
-            if task:
+            if loading:
+                text += " (Modell wird geladen)"
+            elif task:
                 label = ALPAKA_TASK_LABELS.get(
                     task, f"erledigt gerade noch eine Hilfsaufgabe ({task})"
                 )
                 text += f" — OWUI {label}"
-            elif loading:
-                text += " (Modell wird geladen)"
         if guaranteed:
             text += " — garantierter Platz gesichert"
         return text + " ..."
 
     @staticmethod
     def _alpaka_phase_text(entry: Optional[dict]) -> str:
-        """Copy of Filter._phase_text (Ollama-Status v0.13.2)."""
+        """Copy of Filter._phase_text (Ollama-Status v0.15.0)."""
         state = (entry or {}).get("state")
         if state == "loading":
             return ALPAKA_MSG_LOADING
@@ -7697,13 +9325,15 @@ in der Info-Zeile vermerkt.
         return ALPAKA_MSG_GENERATING
 
     async def _series_stream_inner(
-        self, session, url: str, payload: dict, emitter, ticker
+        self, session, url: str, payload: dict, emitter, ticker, label: str = "Serie"
     ):
         """The streaming loop of _series_stream; stops the queue ticker as
         soon as the model answers (v0.16.1)."""
         async with session.post(url, json=payload) as resp:
             if resp.status != 200:
-                detail = (await resp.text())[:300].strip()
+                # v0.20.0: Ollama's own message, in full - the cause of a
+                # crashed runner stands at its end (was cut at 300 before)
+                detail = _ollama_error(await resp.text())
                 return "", None, False, f"HTTP {resp.status} {detail}".strip()
             chunks: list[str] = []
             done_reason = None
@@ -7719,7 +9349,7 @@ in der Info-Zeile vermerkt.
                 except Exception:
                     continue
                 if obj.get("error"):
-                    return "".join(chunks), None, False, str(obj["error"])
+                    return "".join(chunks), None, False, _ollama_error(obj["error"])
                 piece = obj.get("response") or ""
                 if piece:
                     chunks.append(piece)
@@ -7740,11 +9370,11 @@ in der Info-Zeile vermerkt.
                         count = len("".join(chunks).split())
                         await self._emit(
                             emitter,
-                            "Serie: Prompts werden erstellt ... ~"
+                            f"{label}: Prompts werden erstellt ... ~"
                             f"{count:,}".replace(",", ".") + " Wörter",
                         )
                     elif thinking:
-                        await self._emit(emitter, "Serie: Prompt-Modell denkt nach ...")
+                        await self._emit(emitter, f"{label}: Prompt-Modell denkt nach ...")
             return "".join(chunks), done_reason, finished, None
 
     @staticmethod
@@ -7998,7 +9628,10 @@ in der Info-Zeile vermerkt.
         wf = ctx["wf"]
         hints, info = ctx["hints"], ctx["info"]
         used: list[str] = []
-        base = self.valves.comfy_url.rstrip("/")
+        comfy = await self._comfy_overview()  # v0.20.0
+        base = comfy["base"]
+        if comfy["note"]:
+            used.append(comfy["note"])
         prefix = (list_block + "\n\n") if list_block else ""
 
         self._apply_negative(wf, h, eff, used)
@@ -8089,6 +9722,7 @@ in der Info-Zeile vermerkt.
             "original": original,
             # v0.18.0: the input image for the slider (also without a link)
             "original_raw": images_in[0][0] if (h.get("image") and images_in) else None,
+            "comfy": comfy,
             "slot_tag": str(
                 ctx["metadata"].get("chat_id") or f"comfy-{random.randint(10000, 99999)}"
             ),
@@ -8096,20 +9730,20 @@ in der Info-Zeile vermerkt.
         return self._series_render(render)
 
     async def _series_render(self, r: dict):
-        """The rendering generator: holds ONE GPU slot for the whole series,
-        renders the entries one after another and yields every result as
-        soon as it is there. Owns slot release and the closing status line
-        (pipe()'s finally has already run when this starts)."""
+        """The rendering generator: renders the entries and yields every
+        result in list order as soon as it is there. Owns slot release
+        and the closing status line (pipe()'s finally has already run
+        when this starts).
+
+        v0.20.0: the jobs run through a _SlotPool - one GPU slot per
+        reachable ComfyUI instance, held for the whole series. With one
+        instance: one slot, strictly one after another, as before."""
         emitter = r["emitter"]
         h = r["h"]
         items = r["items"]
         total = len(items)
         user_valves = r["user_valves"]
-        base = self.valves.comfy_url.rstrip("/")
         started = time.monotonic()
-        slot_id = None
-        hb_task = None
-        state = {"lost": False}
         ok_count = 0
         image_count = 0
         failed: list[int] = []
@@ -8117,103 +9751,127 @@ in der Info-Zeile vermerkt.
         streak = 0
         end_reason = None
         cancelled = False
-        abort_note = None
         slider: dict = {"cols": self._slider_columns(user_valves)}
         slider_size = self._slider_settings(user_valves)
+        pool = _SlotPool(
+            self,
+            emitter,
+            f"{r['name']} (Serie {total})",
+            r["slot_tag"],
+            "Serie",
+            r.get("comfy"),
+            total,
+        )
         try:
             if r["head"]:
                 yield r["head"]
 
-            if self.valves.use_alpaka_proxy:
-                slot_id, slot_err = await self._acquire_slot(
-                    emitter,
-                    f"{r['name']} (Serie {total})",
-                    r["slot_tag"],
-                    status_label="Serie",
-                )
-                if slot_err:
-                    end_reason = "kein GPU-Slot"
-                    yield self._slot_error_text(slot_err)
-                    return
-                hb_task = asyncio.create_task(self._heartbeat_loop(slot_id, state))
+            slot_err = await pool.open()
+            if slot_err:
+                end_reason = "kein GPU-Slot"
+                yield self._slot_error_text(slot_err)
+                return
 
             timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                for i, item in enumerate(items, start=1):
-                    num = item["num"]
-                    wf_i = copy.deepcopy(r["wf"])
-                    final_prompt = item["prompt"]
-                    if r["triggers"]:
-                        final_prompt = (
-                            final_prompt.rstrip(" ,.") + ", " + ", ".join(r["triggers"])
-                        )
-                    self._set(wf_i, h["prompt"], final_prompt)
-                    seed = (
-                        r["seed_fixed"]
-                        if r["seed_fixed"] >= 0
-                        else random.randint(0, 2**53)
-                    )
-                    has_seed = self._set(wf_i, h.get("seed"), seed)
-                    self._apply_resolution(
-                        wf_i, h, item["ratio"], r["megapixels"], "", []
-                    )
-                    label = f"Serie: Nr. {num} ({i}/{total})"
-                    res = await self._render_job(
-                        session,
-                        base,
-                        wf_i,
-                        h,
-                        label,
-                        emitter,
-                        r["user_id"],
-                        fetch_status=f"{label} Bilder werden abgeholt ...",
-                    )
-                    finished = i
-                    head = f"**Nr. {num}** · {item['label']} · Bild {i}/{total}"
-                    if res["kind"] == "ok":
-                        ok_count += 1
-                        image_count += len(res["blocks"])
-                        streak = 0
-                        block = f"{head}\n\n{item['prompt']}\n\n" + self._compare_block(
-                            r.get("original", ""),
-                            res["blocks"],
-                            getattr(user_valves, "compare_side_by_side", True),
-                        )
-                        await self._slider_add(
-                            slider,
-                            emitter,
-                            slider_size,
-                            f"Nr. {num}",
-                            r.get("original_raw"),
-                            res.get("images_raw") or [],
-                        )
-                        if res["refined"]:
-                            block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
-                        if user_valves.show_prompt:
-                            line = []
-                            if has_seed:
-                                line.append(f"Seed {seed}")
-                            line.append(item["label"])
-                            line += res["notes"]
-                            block += "\n\n*" + " · ".join(line) + "*"
-                        yield block + "\n\n"
-                        continue
+                try:
 
-                    failed.append(num)
-                    streak += 1
-                    block = (
-                        f"**Nr. {num}** · fehlgeschlagen – {res['short']} · "
-                        f"Bild {i}/{total}\n\n{item['prompt']}"
-                    )
-                    if res.get("detail"):
-                        block += f"\n\n```\n{res['detail']}\n```"
-                    yield block + "\n\n"
-                    if res["kind"] == "conn":
-                        end_reason = "ComfyUI nicht erreichbar"
-                        break
-                    if streak >= SERIES_FAIL_STREAK:
-                        end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
-                        break
+                    def job(i: int, item: dict):
+                        async def run(w: dict) -> dict:
+                            wf_i = copy.deepcopy(r["wf"])
+                            final_prompt = item["prompt"]
+                            if r["triggers"]:
+                                final_prompt = (
+                                    final_prompt.rstrip(" ,.")
+                                    + ", "
+                                    + ", ".join(r["triggers"])
+                                )
+                            self._set(wf_i, h["prompt"], final_prompt)
+                            seed = (
+                                r["seed_fixed"]
+                                if r["seed_fixed"] >= 0
+                                else random.randint(0, 2**53)
+                            )
+                            has_seed = self._set(wf_i, h.get("seed"), seed)
+                            self._apply_resolution(
+                                wf_i, h, item["ratio"], r["megapixels"], "", []
+                            )
+                            label = f"Serie: Nr. {item['num']} ({i}/{total})"
+                            res = await self._render_job(
+                                session,
+                                w["base"],
+                                wf_i,
+                                h,
+                                label,
+                                w["emit"],
+                                r["user_id"],
+                                fetch_status=f"{label} Bilder werden abgeholt ...",
+                                where=pool.where(w),
+                            )
+                            res["seed"] = seed if has_seed else None
+                            return res
+
+                        return run
+
+                    pool.start([job(i, item) for i, item in enumerate(items, start=1)])
+                    for i, item in enumerate(items, start=1):
+                        num = item["num"]
+                        res = await pool.result(i - 1)
+                        finished = i
+                        head = f"**Nr. {num}** · {item['label']} · Bild {i}/{total}"
+                        if res["kind"] == "ok":
+                            ok_count += 1
+                            image_count += len(res["blocks"])
+                            streak = 0
+                            block = (
+                                f"{head}\n\n{item['prompt']}\n\n"
+                                + self._compare_block(
+                                    r.get("original", ""),
+                                    res["blocks"],
+                                    getattr(user_valves, "compare_side_by_side", True),
+                                )
+                            )
+                            await self._slider_add(
+                                slider,
+                                emitter,
+                                slider_size,
+                                f"Nr. {num}",
+                                r.get("original_raw"),
+                                res.get("images_raw") or [],
+                            )
+                            if res["refined"]:
+                                block += f"\n\n**Verwendeter Prompt:** {res['refined']}"
+                            if user_valves.show_prompt:
+                                line = []
+                                if res.get("seed") is not None:
+                                    line.append(f"Seed {res['seed']}")
+                                line.append(item["label"])
+                                line += res["notes"]
+                                if res.get("where"):
+                                    line.append(f"gerechnet auf {res['where']}")
+                                block += "\n\n*" + " · ".join(line) + "*"
+                            yield block + "\n\n"
+                            continue
+
+                        failed.append(num)
+                        streak += 1
+                        block = f"**Nr. {num}** · fehlgeschlagen – {res['short']}"
+                        if res.get("where"):
+                            block += f" · {res['where']}"
+                        block += f" · Bild {i}/{total}\n\n{item['prompt']}"
+                        if res.get("detail"):
+                            block += f"\n\n```\n{res['detail']}\n```"
+                        yield block + "\n\n"
+                        if res["kind"] == "conn":
+                            end_reason = "ComfyUI nicht erreichbar"
+                            break
+                        if streak >= SERIES_FAIL_STREAK:
+                            end_reason = f"{SERIES_FAIL_STREAK} Fehlschläge in Folge"
+                            break
+                finally:
+                    # stop whatever still runs (early end, stop button)
+                    # while the connection is still open
+                    await asyncio.shield(pool.close())
 
             elapsed = _duration(time.monotonic() - started)
             if image_count != ok_count:
@@ -8236,10 +9894,13 @@ in der Info-Zeile vermerkt.
                         + ")"
                     )
                 summary += f" · {elapsed}"
+            if pool.share_text():
+                summary += f" · {pool.share_text()}"
             used = list(r["used"])
             if slider.get("note"):
                 used.append(slider["note"])
-            if state.get("lost"):
+            used.extend(pool.notes)
+            if pool.lost:
                 used.append(
                     "Hinweis: die GPU-Slot-Lease war zwischenzeitlich verfallen "
                     "(Alpaka neu gestartet?) — die Serie lief trotzdem weiter"
@@ -8247,25 +9908,24 @@ in der Info-Zeile vermerkt.
             out = "---\n\n" + summary
             if user_valves.show_prompt and used:
                 out += "\n\n*" + " · ".join(used) + "*"
+            elif pool.notes:
+                # v0.20.0: a card that dropped out is always worth a line
+                out += "\n\n*" + " · ".join(pool.notes) + "*"
             yield out
-        except asyncio.CancelledError as e:
+        except asyncio.CancelledError:
             cancelled = True
-            abort_note = getattr(e, "comfy_note", None)
             raise
         except GeneratorExit:
             # The consumer went away (e.g. connection closed)
             cancelled = True
             raise
         finally:
-            if hb_task is not None:
-                hb_task.cancel()
-            if slot_id:
-                # shield: the release must go through even on a second stop
-                await asyncio.shield(self._release_slot(slot_id))
+            # shield: slots are released even on a second stop
+            await asyncio.shield(pool.close())
             if cancelled:
                 text = f"Abgebrochen nach {finished}/{total}"
-                if abort_note:
-                    text += f" — {abort_note}"
+                if pool.abort_note:
+                    text += f" — {pool.abort_note}"
             elif end_reason:
                 text = f"Serie abgebrochen nach {finished}/{total} — {end_reason}"
             else:
